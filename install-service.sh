@@ -32,12 +32,18 @@ if [ ! -x "$PYTHON" ]; then
     exit 1
 fi
 
+_escape_sed() {
+    printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
 mkdir -p "$UNIT_DIR"
-sed -e "s|@REPO@|$REPO|g" -e "s|@PYTHON@|$PYTHON|g" \
+REPO_ESC="$(_escape_sed "$REPO")"
+PYTHON_ESC="$(_escape_sed "$PYTHON")"
+sed -e "s|@REPO@|$REPO_ESC|g" -e "s|@PYTHON@|$PYTHON_ESC|g" \
     "$REPO/deck-stats.service" > "$UNIT"
 
 systemctl --user daemon-reload
-systemctl --user enable --now "$UNIT_NAME"
+systemctl --user enable "$UNIT_NAME"
 systemctl --user restart "$UNIT_NAME"
 
 # A *user* service is torn down by logind as soon as the last login session
@@ -51,4 +57,4 @@ fi
 echo "Linger: $(loginctl show-user "$USER" -p Linger --value)"
 
 echo "Installed $UNIT"
-systemctl --user --no-pager status "$UNIT_NAME" | head -5
+systemctl --user --no-pager -n 0 status "$UNIT_NAME"

@@ -86,8 +86,10 @@ the first log line (`Sensors: {...}`). Missing sensors simply render `--`.
 ## Configuration
 
 All thresholds have defaults that suit a high-end desktop; override them per
-machine through environment variables (put them in the unit's
-`Environment=` lines or in your shell for manual runs):
+machine through environment variables (put them in `~/.config/deck-stats.env`
+— loaded automatically via `EnvironmentFile` and preserved across
+`./install-service.sh` re-runs — via `systemctl --user edit deck-stats`, or in
+your shell for manual runs):
 
 | Variable | Default | Meaning |
 |---|---|---|

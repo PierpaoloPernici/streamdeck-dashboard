@@ -15,7 +15,10 @@ Description=Stream Deck stats dashboard (CPU/GPU/temp)
 [Service]
 Type=simple
 WorkingDirectory=@REPO@
-ExecStart=@PYTHON@ -u @REPO@/deck_stats.py
+ExecStart="@PYTHON@" -u "@REPO@/deck_stats.py"
+# Optional per-machine overrides (DECK_BRIGHTNESS, DECK_PSU_POWER_MAX, ...).
+# Kept outside the generated unit so re-running install-service.sh preserves them.
+EnvironmentFile=-%h/.config/deck-stats.env
 
 Restart=always
 RestartSec=5
