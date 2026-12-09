@@ -159,7 +159,6 @@ def run_cycle(deck, ticks, value, mutate=None):
     ds.UPDATE_SECONDS = 0.0
     ds._STOP = False
     marks = []
-    real_sample = ds.App.sample
 
     def counting(self):
         marks.append((len(marks), deck.sends))
@@ -167,7 +166,7 @@ def run_cycle(deck, ticks, value, mutate=None):
             mutate(len(marks) - 1)
         if len(marks) >= ticks:
             ds._STOP = True
-        return real_sample(self)
+        return {}
 
     ds.App.sample = counting
     try:

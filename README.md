@@ -142,6 +142,7 @@ systemctl status user@$UID.service         # active (running), no session needed
 ```bash
 .venv/bin/python deck_stats.py --preview   # whole deck preview (8×4) in /tmp/deck_preview
 .venv/bin/python benchmark.py --help       # per-tick cost breakdown (see Performance)
+.venv/bin/python test_deck_stats.py        # offline unit checks (sensors, rules, caches)
 .venv/bin/python test_differential.py      # offline checks of the key push path
 journalctl --user -u deck-stats -f         # live logs
 ```
@@ -318,8 +319,8 @@ Corsair PSU); other hardware works, some keys fall back:
 | Key | Intended | Fallback when unavailable |
 |---|---|---|
 | CPU PWR | RAPL package power | **PSU total − GPU** (rest of the system) if the counter is unreadable |
-| CPU FAN | motherboard fan | no fan sensor on the MSI board → uses the PSU fan (pwm %) |
-| CPU 12V | vcore | vcore not exposed → **PSU 12V rail** |
+| PSU FAN | motherboard fan | no fan sensor on the MSI board → uses the PSU fan (pwm %) |
+| PSU 12V | vcore | vcore not exposed → **PSU 12V rail** |
 | GPU MAX | hotspot | hotspot not exposed by `nvidia-smi` → rolling peak of GPU temp |
 
 ## Related projects

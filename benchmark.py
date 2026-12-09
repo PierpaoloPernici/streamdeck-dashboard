@@ -40,7 +40,6 @@ from StreamDeck.DeviceManager import DeviceManager
 from StreamDeck.ImageHelpers import PILHelper
 
 CLK_TCK = os.sysconf("SC_CLK_TCK")
-PAGE_KB = 1024
 
 
 # ---------------- measurement helpers ----------------
@@ -210,8 +209,6 @@ def bench_deck(iters):
                                       sub=ds.resolve_sub(row, col, s)))
         tbl.add("render 32 (prepared once)", [(time.perf_counter() - t0) * 1e3])
 
-        natives = []
-
         def convert_all():
             return [PILHelper.to_native_key_format(deck, img) for img in imgs]
         natives = convert_all()
@@ -233,7 +230,7 @@ def bench_deck(iters):
             tbl.add(name, timeit(fn, 5, warmup=1))
         return med, med_convert
     finally:
-        for img in imgs if imgs else []:
+        for img in imgs:
             img.close()
         try:
             deck.reset()
@@ -267,7 +264,8 @@ def bench_soak(pid, seconds, interval=2.0):
     if not Path(f"/proc/{pid}").exists():
         print(f"  pid {pid} is gone")
         return None
-    print(f"  cmdline: {' '.join(Path(f'/proc/{pid}/cmdline').read_bytes().decode().split())}")
+    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+    print(f"  cmdline: {' '.join(cmdline.replace(chr(0), ' ').split())}")
 
     rss, cpu_pct, threads, fds = [], [], [], []
     _, prev_ticks, _, _ = proc_snapshot(pid)
