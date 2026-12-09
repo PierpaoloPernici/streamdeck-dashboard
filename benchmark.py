@@ -347,8 +347,8 @@ def main():
         print("  note: this is a FULL 32-key push, which is what the phase "
               "measures.\n        run() sends only the keys whose frame "
               "changed: 4.1-11.1 ms/tick measured, depending on how many "
-              "keys moved (32 on the first tick after a reconnect). See the "
-              "README Performance section.")
+              "keys moved (32 on the first tick after a reconnect). See "
+              "docs/performance.md.")
 
     if not args.skip_soak and args.soak_pid:
         bench_soak(args.soak_pid, args.soak_seconds)
