@@ -38,7 +38,7 @@ Row 3 is I/O on the left and power supply on the right.
   `up 4h 07m`, `up 12m`. Uptime comes from `psutil.boot_time()`, so it also
   covers suspend time (a `time.monotonic()` uptime would not)
 - `MEM` (GPU), `MEM` (RAM) and `DSK` show the total as a small second line:
-  `28.3G` over `/32G`, `842.1G` over `/1863G`. A missing total means no line,
+  `28.3G` over `/32G`, `842G` over `/1.8T`. A missing total means no line,
   never a fake one
 - `DSK` is the free space on `/` — what a normal user can still write, not
   counting the reserve the root filesystem keeps for itself

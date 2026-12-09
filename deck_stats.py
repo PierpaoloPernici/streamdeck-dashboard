@@ -102,15 +102,15 @@ ROWS, COLS = 4, 8
 VALUE_MAX_W = KEY_W - 6
 
 # Layout zones inside a key (see the module docstring).
-LABEL_XY = (6, 6)           # top-left, under the row accent strip
+LABEL_XY = (6, 7)           # top-left, under the 4 px accent strip
 LABEL_SIZE = 14
-UNIT_XY = (90, 14)          # top-right, vertically centred on the label
+UNIT_XY = (90, 15)          # top-right, vertically centred on the label
 UNIT_SIZE = 11
-SUB_CY = 78                 # sub-line centre, bottom zone
+SUB_CY = 82                 # sub-line centre, aligned with bar/sparkline
 SUB_SIZE = 13               # sub-line font, shrunk per key if it would not fit
 SUB_MAX_W = 84              # sub-line horizontal budget
-BAR_BOX = (6, 78, 90, 90)   # bar, bottom zone
-SPARK_BOX = (6, 70, 90, 90)  # sparkline, bottom zone
+BAR_BOX = (6, 79, 90, 88)   # bar, bottom zone (84x10 pill)
+SPARK_BOX = (6, 72, 90, 90)  # sparkline, bottom zone
 SPARK_MIN_SPAN = 0.01        # min window span, as a fraction of the value
 
 # DejaVu Sans (condensed where available) is looked up in the usual per-distro
@@ -158,6 +158,7 @@ def font(size: int) -> ImageFont.ImageFont:
 COL_BG = (14, 14, 18)
 COL_BG_CRIT = (60, 14, 14)      # background tint once a key is in CRIT state
 COL_TRACK = (42, 42, 53)
+COL_TRACK_CRIT = (96, 28, 28)
 COL_TITLE = (154, 165, 181)
 COL_VALUE = (240, 240, 245)
 COL_OFF = (96, 96, 108)
@@ -840,7 +841,9 @@ SUBS = {
         if getattr(s["ram"], "total", None) else None),
     # DSK: free / total on the root filesystem, one statvfs per tick
     (2, 4): lambda a, s: (
-        f"/{(s.get('disk_total') or 0) / 1024 ** 3:.0f}G"
+        (f"/{s['disk_total'] / 1024 ** 4:.1f}T"
+         if s["disk_total"] >= 1024 ** 4
+         else f"/{s['disk_total'] / 1024 ** 3:.0f}G")
         if s.get("disk_total") else None),
 }
 
@@ -965,6 +968,57 @@ def spark_points(values, box=SPARK_BOX):
             for i, v in enumerate(values)]
 
 
+def _blend(c1, c2, alpha: float):
+    """Linear RGB blend from c1 toward c2 by alpha in [0, 1]."""
+    return tuple(int(c1[i] + (c2[i] - c1[i]) * alpha) for i in range(3))
+
+
+@functools.lru_cache(maxsize=4)
+def _bar_mask(w: int, h: int, radius: int) -> Image.Image:
+    """2x supersampled rounded-pill alpha mask for crisp progress bars."""
+    m = Image.new("L", (w * 2, h * 2), 0)
+    ImageDraw.Draw(m).rounded_rectangle(
+        (0, 0, w * 2 - 1, h * 2 - 1), radius=radius * 2, fill=255)
+    return m.resize((w, h), Image.LANCZOS)
+
+
+def _draw_bar(img: Image.Image, ratio: float, color, track_color):
+    """Draw an antialiased pill progress bar inside BAR_BOX."""
+    x0, y0, x1, y1 = BAR_BOX
+    bar_w, bar_h = x1 - x0, y1 - y0 + 1
+    strip = Image.new("RGB", (bar_w, bar_h), track_color)
+    fill_w = int(round(bar_w * ratio))
+    if ratio > 0 and fill_w < 2:
+        fill_w = 2
+    if fill_w > 0:
+        sd = ImageDraw.Draw(strip)
+        if fill_w >= 8:
+            sd.rounded_rectangle((0, 0, fill_w - 1, bar_h - 1),
+                                 radius=4, fill=color)
+        else:
+            sd.rectangle((0, 0, fill_w - 1, bar_h - 1), fill=color)
+    img.paste(strip, (x0, y0), _bar_mask(bar_w, bar_h, 4))
+    strip.close()
+
+
+def _draw_sparkline(img: Image.Image, values, color, bg):
+    """Draw a 2x supersampled sparkline with soft area fill and end dot."""
+    x0, y0, x1, y1 = SPARK_BOX
+    w, h = x1 - x0, y1 - y0
+    hi = Image.new("RGB", (w * 2, h * 2), bg)
+    hd = ImageDraw.Draw(hi)
+    pts = spark_points(values, box=(2, 3, w * 2 - 4, h * 2 - 3))
+    poly = [(pts[0][0], h * 2 - 1)] + pts + [(pts[-1][0], h * 2 - 1)]
+    hd.polygon(poly, fill=_blend(bg, color, 0.22))
+    hd.line(pts, fill=color, width=4, joint="curve")
+    ex, ey = pts[-1]
+    hd.ellipse((ex - 3.5, ey - 3.5, ex + 3.5, ey + 3.5), fill=color)
+    lo = hi.resize((w, h), Image.LANCZOS)
+    img.paste(lo, (x0, y0))
+    lo.close()
+    hi.close()
+
+
 def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
                sub=None, history=None) -> Image.Image:
     """Render a 96x96 key following the graphic rules.
@@ -974,6 +1028,7 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
     plain label + value layout.
     """
     size_max = 40
+    suffix = ""
     if value is None:
         text, ratio, color = "--", None, COL_OFF
     elif kind == "clock":
@@ -995,34 +1050,38 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
         ratio = None
         color = COL_VALUE
         if kind == "pct":
-            text = f"{value:.0f}%"
+            text, suffix = f"{value:.0f}", "%"
             ratio = max(0.0, min(1.0, value / 100.0))
             color = key_color(value, warn, crit)
         elif kind in ("temp", "peak"):
             text = f"{value:.0f}°"
             color = key_color(value, warn, crit)
         elif kind == "w":
-            text = f"{value:.0f}W"
+            text, suffix = f"{value:.0f}", "W"
             # crit == 0 means "no thresholds" (key_color would return CRIT)
             color = key_color(value, warn, crit) if crit else COL_VALUE
         elif kind == "ghz":
-            text = f"{value:.1f}G"
+            text, suffix = f"{value:.1f}", "G"
         elif kind == "gb":
-            text = f"{value:.1f}G"
+            text = f"{value:.0f}" if value >= 100 else f"{value:.1f}"
+            suffix = "G"
         elif kind == "v":
-            text = f"{value:.1f}V"
+            text = f"{value:.2f}"
             color = rail_color(value)
         elif kind == "rpm":
             text = f"{value:.0f}"
         elif kind == "rate":
-            text = fmt_rate(value)
+            s = fmt_rate(value)
+            if s.endswith(("K", "M", "G")):
+                text, suffix = s[:-1], s[-1]
+            else:
+                text = s
         else:
             text = f"{value}"
 
-    # Vertical centre of the value. Keys that also draw something in the
-    # bottom zone (bar, sub-line or sparkline) sit a little higher.
+    # Vertical centre of the value. Keep the jump between rows small.
     has_bottom = ratio is not None or sub is not None or history is not None
-    cy = 44 if has_bottom else 54
+    cy = 45 if has_bottom else 50
 
     # A key that reached its critical threshold gets a dark red background so
     # the state is visible from across the room, not just from the glyph color.
@@ -1032,7 +1091,13 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
     d = ImageDraw.Draw(img)
     accent = ACCENTS.get(cell)
     if accent is not None:
-        d.rectangle((0, 0, KEY_W, 2), fill=accent)   # 3 px group accent
+        strip = COL_CRIT if bg == COL_BG_CRIT else accent
+        d.rectangle((0, 0, KEY_W - 1, 2), fill=strip)
+        d.line((0, 3, KEY_W - 1, 3), fill=_blend(bg, strip, 0.35))
+    if bg == COL_BG_CRIT:
+        d.rectangle((0, 0, KEY_W - 1, KEY_H - 1),
+                    outline=_blend(COL_BG_CRIT, COL_CRIT, 0.45))
+
     f_label = font(LABEL_SIZE)
     d.text(LABEL_XY, label, font=f_label, fill=COL_TITLE)
 
@@ -1044,23 +1109,39 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
         if d.textlength(unit, font=f_unit) + gap <= room:
             d.text(UNIT_XY, unit, font=f_unit, fill=COL_TITLE, anchor="rm")
 
-    size = size_max
-    while size > 20 and d.textlength(text, font=font(size)) > VALUE_MAX_W:
-        size -= 2
-    f_val = font(size)
-    # anchor="mm" pins the optical centre, so keys where the font had to shrink
-    # ("28.3G") line up with the ones that did not ("45K").
-    d.text((KEY_W / 2, cy), text, font=f_val, fill=color, anchor="mm")
+    if suffix:
+        size = size_max
+        while size > 20:
+            f_val = font(size)
+            f_suf = font(max(14, int(round(size * 0.66))))
+            w_main = d.textlength(text, font=f_val)
+            w_suf = d.textlength(suffix, font=f_suf)
+            if w_main + 1 + w_suf <= VALUE_MAX_W:
+                break
+            size -= 2
+        else:
+            f_val = font(size)
+            f_suf = font(max(14, int(round(size * 0.66))))
+            w_main = d.textlength(text, font=f_val)
+            w_suf = d.textlength(suffix, font=f_suf)
+        _, top, _, bot = f_val.getbbox(text, anchor="ls")
+        by = cy - (top + bot) / 2.0
+        x0 = (KEY_W - (w_main + 1 + w_suf)) / 2.0
+        d.text((x0, by), text, font=f_val, fill=color, anchor="ls")
+        d.text((x0 + w_main + 1, by), suffix, font=f_suf,
+               fill=_blend(bg, color, 0.78), anchor="ls")
+    else:
+        size = size_max
+        while size > 20 and d.textlength(text, font=font(size)) > VALUE_MAX_W:
+            size -= 2
+        f_val = font(size)
+        # anchor="mm" pins the optical centre, so keys where the font had to
+        # shrink ("12.06") line up with the ones that did not ("45").
+        d.text((KEY_W / 2, cy), text, font=f_val, fill=color, anchor="mm")
 
     if ratio is not None:  # bar only on UTIL/VRAM/RAM/FAN
-        d.rounded_rectangle(BAR_BOX, radius=5, fill=COL_TRACK)
-        fill_w = int((BAR_BOX[2] - BAR_BOX[0]) * ratio)
-        if fill_w >= 10:
-            d.rounded_rectangle((BAR_BOX[0], BAR_BOX[1], BAR_BOX[0] + fill_w,
-                                 BAR_BOX[3]), radius=5, fill=color)
-        elif fill_w > 0:
-            d.rectangle((BAR_BOX[0], BAR_BOX[1], BAR_BOX[0] + fill_w,
-                         BAR_BOX[3]), fill=color)
+        _draw_bar(img, ratio, color,
+                  COL_TRACK_CRIT if bg == COL_BG_CRIT else COL_TRACK)
     elif sub:              # bottom zone: bar wins, then the sub-line
         size_sub = SUB_SIZE
         while (size_sub > 9
@@ -1069,7 +1150,7 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
         d.text((KEY_W / 2, SUB_CY), sub, font=font(size_sub), fill=COL_TITLE,
                anchor="mm")
     elif history is not None and len(history) > 1:
-        d.line(spark_points(history), fill=color, width=2, joint="curve")
+        _draw_sparkline(img, history, color, bg)
 
     return img
 
