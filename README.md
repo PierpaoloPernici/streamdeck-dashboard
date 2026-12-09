@@ -194,10 +194,12 @@ keeps sending all 32 of them. Over 199 ticks at 1.5 s on a working desktop:
 | cost of comparing 32 encoded frames | 0.026 ms per tick |
 
 So most of the USB traffic is re-sending a picture the key already shows. The
-dashboard now compares the **encoded bytes** per key and skips the ones that did
-not change (`push_key()`): comparing the picture rather than the sensor value is
-the point, because a number can stay put while its picture changes anyway (a
-sparkline advancing, a value crossing its warn threshold).
+dashboard now caches each key's render input specification (with `TIME` uptime
+normalized to the minute) so unchanged keys skip both `render_key()` and JPEG
+encoding, and `push_key()` compares the **encoded bytes** per key as a final
+guard before writing to the device: comparing the picture rather than the sensor
+value alone ensures that a sparkline advancing or a value crossing its warn
+threshold always updates the key.
 
 | measured with the device free, A/B in the same process | |
 |---|--:|
@@ -217,6 +219,26 @@ wrong and impossible to notice from the outside, with a fake deck: the first
 tick paints 32, later ticks only what changed, a reconnect repaints everything,
 a failed HID write leaves the frame owed, and crossing a warn/crit threshold
 really does produce different bytes.
+
+### Slow-sensor caching and lazy polling
+
+On top of differential rendering/push, sensor polling was trimmed so slow-moving
+hardware endpoints are not hit on every 1.5 s tick:
+
+- **Lazy unused sensors (`Sample`)**: `psu_fan_rpm` (`fan1_input`) stays wired
+  and readable on demand without paying a ~2 ms USB control transfer to the PSU
+  every tick when no key displays RPM.
+- **Slow-sensor TTL (`DECK_SLOW_SECONDS`, default `6.0` s)**: `nvme_temps`,
+  `psu_vrm`, `psu_fan_pct`, `rail12`, and `statvfs("/")` are cached for 6 s
+  (4 ticks), while fast/sparkline sensors (`psu_w`, CPU, GPU, memory, I/O)
+  continue polling every tick.
+
+| `benchmark.py --skip-deck --skip-soak` (Python 3.14.10) | median | p95 | notes |
+|---|--:|--:|---|
+| `sample() without nvidia-smi` (`DECK_SLOW_SECONDS=0`) | 34.0 ms | 35.0 ms | uncached full poll (3 NVMe SMART 13.0 ms, 4 Corsair PSU ~10 ms) |
+| `sample() without nvidia-smi` (`DECK_SLOW_SECONDS=6.0`) | **3.0 ms** | 3.4 ms | cached tick (3 of 4 ticks; **~91 % lower**, ~10.8 ms amortized) |
+| Corsair PSU USB transfers | 1.75 / tick | | down from 5 / tick (−65 %) |
+| NVMe SMART commands | −75 % | | 1 poll every 4 ticks instead of every tick |
 
 Resources, sampled from `/proc` every 2 s for 180 s while the service ran:
 
@@ -243,8 +265,10 @@ so `nvidia-smi` stays.
 
 Headroom at faster refresh rates, *theoretical* (the measured per-tick time
 divided by the interval — the behaviour of the PSU and the USB endpoint at high
-rates is not benchmarked). With the differential refresh a tick lands between
-47 ms (quiet machine, ~5 keys moving) and 54 ms (busy machine, ~11 keys moving):
+rates is not benchmarked). With differential refresh and `DECK_SLOW_SECONDS=6.0`,
+a typical cached tick spends ~3.0 ms on sysfs/`psutil`, ~11–20 ms on
+`nvidia-smi`, and ~4–11 ms on differential render/USB (~20–34 ms total, ~2–3 %
+occupancy at 1.5 s; uncached ticks every 6 s still sit around 50–65 ms):
 
 | `DECK_UPDATE_SECONDS` | tick occupancy |
 |---|--:|
@@ -260,6 +284,7 @@ unchanged frames measured the same 67 % as at 1.5 s.
 
 ```bash
 .venv/bin/python benchmark.py --skip-deck        # sensors + render + soak, device untouched
+.venv/bin/python test_deck_stats.py              # unit checks, no device needed
 .venv/bin/python test_differential.py            # push path, no device needed
 systemctl --user stop deck-stats                 # the USB phase needs the device
 .venv/bin/python benchmark.py --skip-soak
