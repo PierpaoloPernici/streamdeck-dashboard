@@ -94,6 +94,7 @@ machine through environment variables (put them in the unit's
 | `DECK_UPDATE_SECONDS` | `1.5` | refresh interval |
 | `DECK_BRIGHTNESS` | `70` | deck brightness 0–100 |
 | `DECK_PEAK_WINDOW` | `3600` | horizon of the `MAX` keys, in seconds |
+| `DECK_GPU_INDEX` | `0` | GPU index passed to `nvidia-smi -i` |
 | `DECK_GPU_POWER_MAX` | `550` | GPU board power limit (W); warn at 65 %, red at 90 % |
 | `DECK_PSU_POWER_MAX` | `650` | PSU rated output (W); warn at 70 %, red at 92 % |
 

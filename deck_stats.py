@@ -42,6 +42,7 @@ overridable through the environment:
   DECK_UPDATE_SECONDS  refresh interval, default 1.5
   DECK_BRIGHTNESS      deck brightness 0-100, default 70
   DECK_PEAK_WINDOW     horizon of the MAX keys in seconds, default 3600
+  DECK_GPU_INDEX       GPU index for nvidia-smi -i, default 0
   DECK_GPU_POWER_MAX   GPU board power limit in W, default 550
   DECK_PSU_POWER_MAX   PSU rated output in W, default 650
 """
@@ -66,20 +67,31 @@ from StreamDeck.ImageHelpers import PILHelper
 # ---------------- Config -------------
 
 
-def _env_num(name, default, cast=float):
-    """Numeric override from the environment, silent fallback to default."""
+def _env_num(name, default, cast=float, low=None, high=None):
+    """Numeric override from the environment, bounded and safe against invalid values."""
     try:
-        return cast(os.environ[name])
+        val = cast(os.environ[name])
     except (KeyError, ValueError):
         return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
+    if low is not None and val < low:
+        return default
+    if high is not None and val > high:
+        return default
+    return val
 
 
-UPDATE_SECONDS = _env_num("DECK_UPDATE_SECONDS", 1.5)
-BRIGHTNESS = _env_num("DECK_BRIGHTNESS", 70, int)
-PEAK_WINDOW = _env_num("DECK_PEAK_WINDOW", 3600.0)   # rolling peak horizon (s)
+UPDATE_SECONDS = _env_num("DECK_UPDATE_SECONDS", 1.5, low=0.1)
+BRIGHTNESS = _env_num("DECK_BRIGHTNESS", 70, int, low=0, high=100)
+PEAK_WINDOW = _env_num("DECK_PEAK_WINDOW", 3600.0, low=1.0)   # rolling peak horizon (s)
+GPU_INDEX = _env_num("DECK_GPU_INDEX", 0, int, low=0)
+GPU_FAIL_LIMIT = 3
+GPU_COOLDOWN_S = 60.0
+HWMON_REPROBE_S = 15.0
 
 KEY_W, KEY_H = 96, 96
-COLS = 8
+ROWS, COLS = 4, 8
 
 # Horizontal budget for the big value: 3 px of margin per side. The value is
 # centred, the label sits above it, so nothing else competes for this width.
@@ -174,8 +186,8 @@ def _accent_map():
 ACCENTS = _accent_map()
 
 # Power thresholds are derived from the machine's own limits (see env vars).
-GPU_POWER_MAX = _env_num("DECK_GPU_POWER_MAX", 550.0)
-PSU_POWER_MAX = _env_num("DECK_PSU_POWER_MAX", 650.0)
+GPU_POWER_MAX = _env_num("DECK_GPU_POWER_MAX", 550.0, low=1.0)
+PSU_POWER_MAX = _env_num("DECK_PSU_POWER_MAX", 650.0, low=1.0)
 GPU_W_WARN, GPU_W_CRIT = GPU_POWER_MAX * 0.65, GPU_POWER_MAX * 0.90
 PSU_W_WARN, PSU_W_CRIT = PSU_POWER_MAX * 0.70, PSU_POWER_MAX * 0.92
 
@@ -230,12 +242,29 @@ def hwmon_name(hwmon_dir):
 
 def hwmon_value(hwmon_dir, attr: str):
     """Raw integer value, or None when the sensor/attribute is missing."""
-    if hwmon_dir is None:
+    if hwmon_dir is None or attr is None:
         return None
     try:
         return int((hwmon_dir / attr).read_text())
     except (OSError, ValueError):
         return None
+
+
+def find_hwmon_attr(hwmon_dir, *labels: str, fallback=None):
+    """Find tempN_input matching any of the given tempN_label names."""
+    if hwmon_dir is None:
+        return fallback
+    by_label = {}
+    for p in sorted(hwmon_dir.glob("temp*_label")):
+        try:
+            label = p.read_text().strip()
+        except OSError:
+            continue
+        by_label.setdefault(label, p.name.replace("_label", "_input"))
+    for label in labels:
+        if label in by_label:
+            return by_label[label]
+    return fallback
 
 
 def hwmon_scaled(hwmon_dir, attr: str, divisor: float):
@@ -290,11 +319,29 @@ def nvme_hwmons() -> list:
     return [hwmon for *_, hwmon in found]
 
 
-# CPU temperature chip: AMD exposes k10temp, Intel coretemp.
-CPUTEMP = find_hwmon("k10temp", "coretemp")
-NVMES = nvme_hwmons()
-CORSAIR = find_hwmon("corsairpsu", "corsair-psu")
-RAPL, RAPL_RANGE = find_rapl()
+CPUTEMP = None
+CPU_TEMP_ATTR = "temp1_input"
+CCD1_TEMP_ATTR = None
+NVMES = []
+CORSAIR = None
+RAPL = None
+RAPL_RANGE = None
+
+
+def discover_sensors():
+    """Detect CPU, NVMe, PSU hwmon paths and RAPL energy counter."""
+    global CPUTEMP, CPU_TEMP_ATTR, CCD1_TEMP_ATTR, NVMES, CORSAIR, RAPL, RAPL_RANGE
+    # CPU temperature chip: AMD exposes k10temp, Intel coretemp.
+    CPUTEMP = find_hwmon("k10temp", "coretemp")
+    CPU_TEMP_ATTR = find_hwmon_attr(
+        CPUTEMP, "Tctl", "Tdie", "Package id 0", fallback="temp1_input")
+    CCD1_TEMP_ATTR = find_hwmon_attr(CPUTEMP, "Tccd1")
+    NVMES = nvme_hwmons()
+    CORSAIR = find_hwmon("corsairpsu", "corsair-psu")
+    RAPL, RAPL_RANGE = find_rapl()
+
+
+discover_sensors()
 
 
 def _core_max():
@@ -329,18 +376,25 @@ def gpu_read():
     """GPU data from nvidia-smi (one subprocess per tick, ~11 ms measured).
 
     Only the individual fields are forgiving: a read that genuinely failed
-    (timeout, binary missing, short row) still raises into the except below
-    and returns None, which is the right signal to blank every GPU key.
+    (timeout, binary missing, non-zero exit, short row) still raises into the
+    except below and returns None, which is the right signal to blank every GPU
+    key.
     """
     try:
-        out = subprocess.run(
-            ["nvidia-smi",
+        res = subprocess.run(
+            ["nvidia-smi", "-i", str(GPU_INDEX),
              "--query-gpu=temperature.gpu,utilization.gpu,fan.speed,"
              "power.draw,memory.used,memory.total,clocks.gr",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=3,
-        ).stdout
-        t, u, f, p, mu, mt, clk = (x.strip() for x in out.split(","))
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip().splitlines()
+            raise RuntimeError(err[0] if err else f"exit {res.returncode}")
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+        if not lines:
+            raise RuntimeError("empty output")
+        t, u, f, p, mu, mt, clk = (x.strip() for x in lines[0].split(","))
         clk_mhz = _f(clk)
         return {
             "temp": _f(t), "util": _f(u), "fan": _f(f),
@@ -361,23 +415,36 @@ def _loadavg():
         return [None, None]
 
 
+def _is_physical_iface(iface: str) -> bool:
+    """True when the network interface is backed by a kernel device."""
+    return Path("/sys/class/net", iface, "device").exists()
+
+
 def _net_io():
-    """Total rx/tx bytes (excluding lo) from /proc/net/dev."""
-    rx = tx = 0
+    """Total rx/tx bytes from /proc/net/dev (physical NICs preferred)."""
+    phys_rx = phys_tx = 0
+    all_rx = all_tx = 0
+    has_phys = False
     try:
         with open("/proc/net/dev") as f:
             for line in f:
                 if ":" not in line:
                     continue
                 iface, data = line.split(":", 1)
-                if iface.strip() in ("lo",):
+                iface = iface.strip()
+                if iface == "lo":
                     continue
                 fields = data.split()
-                rx += int(fields[0])
-                tx += int(fields[8])
+                rx_b, tx_b = int(fields[0]), int(fields[8])
+                all_rx += rx_b
+                all_tx += tx_b
+                if _is_physical_iface(iface):
+                    has_phys = True
+                    phys_rx += rx_b
+                    phys_tx += tx_b
     except (OSError, ValueError, IndexError):
         return None, None
-    return rx, tx
+    return (phys_rx, phys_tx) if has_phys else (all_rx, all_tx)
 
 
 def _disk_io():
@@ -435,19 +502,81 @@ class App:
         }
         # (row, col) -> recent numeric values, for the sparklines
         self.history = defaultdict(lambda: deque(maxlen=HISTORY_LEN))
+        self._gpu_fails = 0
+        self._gpu_park_until = -math.inf
+        self._lost_hwmons = set()
+        self._hwmon_probe_t = -math.inf
 
     # --- data sources ---
 
+    def _read_gpu(self, t_now):
+        """Read GPU telemetry with backoff when nvidia-smi persistently fails."""
+        if t_now < self._gpu_park_until:
+            return None
+        gpu = gpu_read()
+        if gpu is not None:
+            self._gpu_fails = 0
+            return gpu
+        self._gpu_fails += 1
+        if self._gpu_fails >= GPU_FAIL_LIMIT:
+            self._gpu_park_until = t_now + GPU_COOLDOWN_S
+            self._gpu_fails = 0
+            print(f"[gpu] nvidia-smi failed {GPU_FAIL_LIMIT}x, "
+                  f"pausing checks for {GPU_COOLDOWN_S:.0f}s", file=sys.stderr)
+        return None
+
+    def _refresh_hwmons(self, t_now):
+        """Re-probe hwmon sysfs paths if a previously detected device vanished."""
+        global CPUTEMP, CPU_TEMP_ATTR, CCD1_TEMP_ATTR, NVMES, CORSAIR
+        newly_lost = set()
+        if CPUTEMP is not None and not CPUTEMP.is_dir():
+            newly_lost.add("cpu")
+        if any(not n.is_dir() for n in NVMES):
+            newly_lost.add("nvme")
+        if CORSAIR is not None and hwmon_name(CORSAIR) not in ("corsairpsu", "corsair-psu"):
+            newly_lost.add("psu")
+
+        fresh = newly_lost - self._lost_hwmons
+        self._lost_hwmons |= newly_lost
+        if not self._lost_hwmons:
+            return
+        if not fresh and (t_now - self._hwmon_probe_t) < HWMON_REPROBE_S:
+            return
+        self._hwmon_probe_t = t_now
+
+        if "cpu" in self._lost_hwmons:
+            cpu = find_hwmon("k10temp", "coretemp")
+            if cpu is not None:
+                CPUTEMP = cpu
+                CPU_TEMP_ATTR = find_hwmon_attr(
+                    CPUTEMP, "Tctl", "Tdie", "Package id 0", fallback="temp1_input")
+                CCD1_TEMP_ATTR = find_hwmon_attr(CPUTEMP, "Tccd1")
+                self._lost_hwmons.discard("cpu")
+                print(f"[hwmon] re-detected cpu_temp: {cpu.name}", file=sys.stderr)
+        if "nvme" in self._lost_hwmons:
+            nvmes = nvme_hwmons()
+            if nvmes:
+                NVMES = nvmes
+                self._lost_hwmons.discard("nvme")
+                print(f"[hwmon] re-detected nvme: {len(nvmes)} drive(s)", file=sys.stderr)
+        if "psu" in self._lost_hwmons:
+            psu = find_hwmon("corsairpsu", "corsair-psu")
+            if psu is not None:
+                CORSAIR = psu
+                self._lost_hwmons.discard("psu")
+                print(f"[hwmon] re-detected psu: {psu.name}", file=sys.stderr)
+
     def sample(self):
         t = time.monotonic()
+        self._refresh_hwmons(t)
         s = {
             "t": t,
             "cpu_pct": psutil.cpu_percent(None),
             "cpu_core_max": _core_max(),
-            "cpu_temp": hwmon_scaled(CPUTEMP, "temp1_input", 1000),   # Tctl
-            "ccd1_temp": hwmon_scaled(CPUTEMP, "temp3_input", 1000),  # Tccd1
+            "cpu_temp": hwmon_scaled(CPUTEMP, CPU_TEMP_ATTR, 1000),
+            "ccd1_temp": hwmon_scaled(CPUTEMP, CCD1_TEMP_ATTR, 1000),
             "cpu_clk": self._cpu_clk(),
-            "gpu": gpu_read(),
+            "gpu": self._read_gpu(t),
             # one slot per drive, None when that drive is not reporting: keeps
             # every temperature aligned with its controller instead of shifting
             # the whole list when a sensor goes away
@@ -1000,6 +1129,17 @@ def _shutdown(deck, code: int = 0):
     os._exit(code)
 
 
+def pick_deck(decks):
+    """Return the first attached Stream Deck matching the 4x8 XL layout."""
+    for d in decks:
+        try:
+            if d.key_layout() == (ROWS, COLS):
+                return d
+        except Exception:
+            continue
+    return None
+
+
 def main():
     manager = DeviceManager()
     print("Sensors:", {
@@ -1015,11 +1155,17 @@ def main():
     while not _STOP:
         try:
             decks = manager.enumerate()
-            if not decks:
-                print("No Stream Deck found, retrying in 3s...")
+            deck = pick_deck(decks)
+            if deck is None:
+                if decks:
+                    seen = ", ".join(
+                        f"{d.deck_type()} {d.key_layout()}" for d in decks)
+                    print(f"No {ROWS}x{COLS} Stream Deck found (saw: {seen}), "
+                          "retrying in 3s...")
+                else:
+                    print("No Stream Deck found, retrying in 3s...")
                 time.sleep(3)
                 continue
-            deck = decks[0]
             if not deck.is_open():
                 deck.open()
             run(deck)                     # returns once _STOP is set
