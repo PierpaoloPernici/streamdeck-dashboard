@@ -36,6 +36,11 @@ Usage:
   deck_stats.py            run the monitor
   deck_stats.py --preview  render the whole deck preview to /tmp/deck_preview
 
+Key presses (while running):
+  TIME                     cycle brightness (100% -> 70% -> 25% -> off/paused)
+  any key (while off)      wake back to 100% and resume polling
+  CPU MAX / GPU MAX        reset that key's rolling peak window
+
 Everything machine-specific is either auto-detected (sensors, fonts, RAPL) or
 overridable through the environment:
 
@@ -51,6 +56,7 @@ overridable through the environment:
 import functools
 import math
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -87,6 +93,7 @@ def _env_num(name, default, cast=float, low=None, high=None):
 UPDATE_SECONDS = _env_num("DECK_UPDATE_SECONDS", 1.5, low=0.1)
 SLOW_SENSOR_SECONDS = _env_num("DECK_SLOW_SECONDS", 6.0, low=0.0)
 BRIGHTNESS = _env_num("DECK_BRIGHTNESS", 70, int, low=0, high=100)
+BRIGHTNESS_LEVELS = (100, 70, 25, 0)
 PEAK_WINDOW = _env_num("DECK_PEAK_WINDOW", 3600.0, low=1.0)   # rolling peak horizon (s)
 HISTORY_LEN = 40            # samples kept per key (~1 min at 1.5 s)
 GPU_INDEX = _env_num("DECK_GPU_INDEX", 0, int, low=0)
@@ -96,6 +103,17 @@ HWMON_REPROBE_S = 15.0
 
 KEY_W, KEY_H = 96, 96
 ROWS, COLS = 4, 8
+KEY_CPU_MAX = 0 * COLS + 2
+KEY_GPU_MAX = 1 * COLS + 2
+KEY_TIME = 2 * COLS + 0
+
+
+def next_brightness(current: int) -> int:
+    """Cycle brightness down through BRIGHTNESS_LEVELS (100 -> 70 -> 25 -> 0 -> 100)."""
+    for level in BRIGHTNESS_LEVELS:
+        if level < current:
+            return level
+    return BRIGHTNESS_LEVELS[0]
 
 # Horizontal budget for the big value: 3 px of margin per side. The value is
 # centred, the label sits above it, so nothing else competes for this width.
@@ -719,6 +737,18 @@ class App:
             window.append((t_now, value))
         return max((v for _, v in window), default=None)
 
+    def reset_peak(self, key):
+        """Clear the rolling peak history for one key (e.g. 'cpu' or 'gpu')."""
+        self.st["peaks"].pop(key, None)
+
+    def reset_baselines(self):
+        """Drop differential baselines after a pause so rates/RAPL do not spike."""
+        self.st["rapl"] = None
+        self.st["rapl_t"] = None
+        for k in ("net_rx", "net_tx", "disk_r", "disk_w"):
+            self.st.pop(k, None)
+        self._slow_cache.clear()
+
     def rate(self, key, value_now, t_now):
         """Rate from a cumulative counter (bytes/s)."""
         if value_now is None:
@@ -743,6 +773,7 @@ APP = App()
 # Set by the SIGTERM/SIGINT handler; checked by the render loop.
 _STOP = False
 _STOP_EVENT = threading.Event()
+_WAKE_EVENT = threading.Event()
 
 def _nvme_temp(s, index):
     """Temperature of the index-th NVMe drive, None when it has no reading."""
@@ -1186,19 +1217,65 @@ def run(deck):
     Skipping the identical frames is what the USB push costs: ~27 ms for all
     32 keys, ~4.5 ms measured when only the changed ones are sent.
     """
+    brightness = BRIGHTNESS
     deck.reset()
-    deck.set_brightness(BRIGHTNESS)
+    deck.set_brightness(brightness)
     print(f"Connected: {deck.deck_type()} (serial {deck.get_serial_number()})")
     psutil.cpu_percent(None)  # calibrate the first sample
     psutil.cpu_percent(None, percpu=True)  # separate baseline for CORE
 
     if not _STOP:
         _STOP_EVENT.clear()
+        _WAKE_EVENT.clear()
+
+    events = queue.SimpleQueue()
+
+    def on_key(_deck, key, pressed):
+        if pressed:
+            events.put(key)
+            _WAKE_EVENT.set()
+
+    if hasattr(deck, "set_key_callback"):
+        deck.set_key_callback(on_key)
+
     pushed = {}                                 # key -> frame on the key now
     rendered = {}                               # key -> last rendered input spec
     next_tick = time.monotonic()
     try:
         while not _STOP:
+            while True:
+                try:
+                    key = events.get_nowait()
+                except queue.Empty:
+                    break
+                if brightness == 0:
+                    brightness = next_brightness(0)
+                    deck.set_brightness(brightness)
+                    APP.reset_baselines()
+                    psutil.cpu_percent(None)
+                    psutil.cpu_percent(None, percpu=True)
+                    next_tick = time.monotonic()
+                    print(f"Brightness: {brightness}%")
+                elif key == KEY_TIME:
+                    brightness = next_brightness(brightness)
+                    deck.set_brightness(brightness)
+                    state = "paused" if brightness == 0 else f"{brightness}%"
+                    print(f"Brightness: {state}")
+                elif key == KEY_CPU_MAX:
+                    APP.reset_peak("cpu")
+                    print("Reset peak: CPU MAX")
+                elif key == KEY_GPU_MAX:
+                    APP.reset_peak("gpu")
+                    print("Reset peak: GPU MAX")
+
+            if brightness == 0:
+                _WAKE_EVENT.clear()
+                if not _STOP and events.empty():
+                    _WAKE_EVENT.wait(3.0)
+                if not _STOP and not deck.is_open():
+                    raise IOError("Stream Deck disconnected")
+                continue
+
             s = APP.sample()
             for row, col, label, kind, getter, warn, crit in WIDGETS:
                 try:
@@ -1242,9 +1319,17 @@ def run(deck):
             if delay < 0:                    # fell behind: resync, no bursts
                 next_tick = time.monotonic()
                 delay = 0
-            if not _STOP and delay > 0:
-                _STOP_EVENT.wait(delay)
+            _WAKE_EVENT.clear()
+            if not _STOP and events.empty() and delay > 0:
+                _WAKE_EVENT.wait(delay)
+                if not events.empty():
+                    next_tick = time.monotonic()
     finally:
+        if hasattr(deck, "set_key_callback"):
+            try:
+                deck.set_key_callback(None)
+            except Exception:
+                pass
         # leaving the keys lit on stale numbers looks like a live dashboard
         try:
             deck.reset()
@@ -1258,6 +1343,7 @@ def _graceful_sigterm(signum, frame):
     global _STOP
     _STOP = True
     _STOP_EVENT.set()
+    _WAKE_EVENT.set()
 
 
 def _shutdown(deck, code: int = 0):

@@ -31,6 +31,7 @@ class FakeDeck:
         self.resets = 0
         self.brightness = None
         self.last = {}
+        self._key_callback = None
 
     # --- the slice of the deck API that run()/push_key() touch ---
     def deck_type(self):
@@ -53,6 +54,14 @@ class FakeDeck:
 
     def set_brightness(self, value):
         self.brightness = value
+
+    def set_key_callback(self, callback):
+        self._key_callback = callback
+
+    def press(self, key):
+        if self._key_callback is not None:
+            self._key_callback(self, key, True)
+            self._key_callback(self, key, False)
 
     def key_layout(self):
         return (4, ds.COLS)

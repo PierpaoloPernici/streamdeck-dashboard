@@ -23,6 +23,13 @@ so the two rows read as one table and a value can be compared vertically. `PSU`
 sits under the two `PWR` keys (all watts) and the PSU `FAN` under the GPU `FAN`.
 Row 3 is I/O on the left and power supply on the right.
 
+## Controls
+
+- **`TIME`**: cycles deck brightness through `100 % → 70 % → 25 % → off`. While
+  off (`0 %`), sensor polling and rendering pause completely; pressing **any
+  key** wakes the deck back to `100 %` and resumes polling.
+- **CPU `MAX` / GPU `MAX`**: clears that key's rolling peak window immediately.
+
 ## Graphic rules
 
 - 4–6 char label on top, small; large centered value

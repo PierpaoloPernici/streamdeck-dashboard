@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -482,6 +483,123 @@ def test_run_render_cache_and_sigterm():
     assert (time.monotonic() - t0) < 0.2
     ds._STOP = False
     ds._STOP_EVENT.clear()
+    ds._WAKE_EVENT.clear()
+
+
+def test_next_brightness_cycle():
+    assert ds.next_brightness(100) == 70
+    assert ds.next_brightness(70) == 25
+    assert ds.next_brightness(25) == 0
+    assert ds.next_brightness(0) == 100
+    assert ds.next_brightness(80) == 70
+    assert ds.next_brightness(50) == 25
+    assert ds.next_brightness(10) == 0
+
+
+def test_key_press_brightness_pause_and_wake():
+    saved = (
+        ds.WIDGETS, ds.UPDATE_SECONDS, ds.BRIGHTNESS, ds.HISTORY_KEYS,
+        ds.UNITS, ds.SUBS, ds._STOP, ds.App.sample,
+    )
+    sample_calls = 0
+    sample_evt = threading.Event()
+    ds.APP.st["peaks"] = {"cpu": deque([(1.0, 99.0)]), "gpu": deque([(1.0, 88.0)])}
+    ds.APP.st["rapl"] = 123456
+    ds.APP.st["rapl_t"] = 10.0
+
+    def wait_samples(target, timeout=1.0):
+        deadline = time.monotonic() + timeout
+        while sample_calls < target:
+            rem = deadline - time.monotonic()
+            assert rem > 0, f"timed out waiting for sample {target} (at {sample_calls})"
+            sample_evt.clear()
+            if sample_calls >= target:
+                break
+            sample_evt.wait(rem)
+
+    try:
+        ds.WIDGETS = [(row, col, f"K{row}{col}", "temp", lambda a, s: 42.0, 75, 90)
+                      for row in range(4) for col in range(ds.COLS)]
+        ds.HISTORY_KEYS = set()
+        ds.UNITS = {}
+        ds.SUBS = {}
+        ds.UPDATE_SECONDS = 0.02
+        ds.BRIGHTNESS = 70
+        ds._STOP = False
+
+        def fake_sample(self):
+            nonlocal sample_calls
+            sample_calls += 1
+            sample_evt.set()
+            return {}
+
+        ds.App.sample = fake_sample
+        deck = td.FakeDeck()
+        t = threading.Thread(target=ds.run, args=(deck,), daemon=True)
+        t.start()
+
+        wait_samples(1)
+        assert deck.brightness == 70
+
+        # Reset CPU & GPU MAX peaks via key presses
+        deck.press(ds.KEY_CPU_MAX)
+        deck.press(ds.KEY_GPU_MAX)
+        before = sample_calls
+        wait_samples(before + 2)
+        assert "cpu" not in ds.APP.st["peaks"]
+        assert "gpu" not in ds.APP.st["peaks"]
+
+        # Cycle brightness: 70 -> 25 -> 0 (paused)
+        deck.press(ds.KEY_TIME)
+        deadline = time.monotonic() + 1.0
+        while deck.brightness != 25:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        deck.press(ds.KEY_TIME)
+        deadline = time.monotonic() + 1.0
+        while deck.brightness != 0:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        # Polling must pause while brightness == 0
+        time.sleep(0.05)
+        paused_calls = sample_calls
+        time.sleep(0.10)
+        assert sample_calls == paused_calls, (paused_calls, sample_calls)
+
+        # Any key wakes from 0% -> 100%, resets baselines, and resumes polling
+        deck.press(0)
+        deadline = time.monotonic() + 1.0
+        while deck.brightness != 100:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert ds.APP.st["rapl"] is None
+        wait_samples(paused_calls + 1)
+
+        # Pause again and verify SIGTERM wakes and exits promptly
+        deck.press(ds.KEY_TIME)  # 100 -> 70
+        deck.press(ds.KEY_TIME)  # 70 -> 25
+        deck.press(ds.KEY_TIME)  # 25 -> 0
+        deadline = time.monotonic() + 1.0
+        while deck.brightness != 0:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        t0 = time.monotonic()
+        ds._graceful_sigterm(15, None)
+        t.join(timeout=1.0)
+        assert not t.is_alive()
+        assert (time.monotonic() - t0) < 0.5
+        assert deck._key_callback is None
+    finally:
+        (
+            ds.WIDGETS, ds.UPDATE_SECONDS, ds.BRIGHTNESS, ds.HISTORY_KEYS,
+            ds.UNITS, ds.SUBS, ds._STOP, ds.App.sample,
+        ) = saved
+        ds._STOP = False
+        ds._STOP_EVENT.clear()
+        ds._WAKE_EVENT.clear()
+        ds.APP.st["peaks"].clear()
 
 
 def main():
@@ -500,6 +618,8 @@ def main():
         test_net_io_physical_and_fallback,
         test_pick_deck,
         test_run_render_cache_and_sigterm,
+        test_next_brightness_cycle,
+        test_key_press_brightness_pause_and_wake,
     ]
     for check in checks:
         check()
