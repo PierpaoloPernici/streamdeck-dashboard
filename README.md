@@ -1,8 +1,15 @@
 # Deck Stats — Stream Deck 8×4 dashboard
 
-![Dashboard layout — device mockup](assets/deck-mockup.png)
+![Deck Stats — Stream Deck XL dashboard](assets/streamdeck3d.jpeg)
 
-> Device mockup rendered by `deck_stats.py --preview`; shown values are simulated.
+> 3D render of the dashboard (shown values are simulated). [Open the current version preview](assets/deck-mockup.png) directly, or expand it below.
+
+<details>
+<summary>Preview of the current version (<code>deck_stats.py --preview</code>)</summary>
+
+![Current version preview](assets/deck-mockup.png)
+
+</details>
 
 Standalone Linux system monitor for **Elgato Stream Deck XL** (32 keys =
 4 rows × 8 columns). No Elgato host app or OpenDeck plugin required — plain
