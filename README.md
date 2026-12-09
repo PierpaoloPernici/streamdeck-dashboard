@@ -94,6 +94,7 @@ your shell for manual runs):
 | Variable | Default | Meaning |
 |---|---|---|
 | `DECK_UPDATE_SECONDS` | `1.5` | refresh interval |
+| `DECK_SLOW_SECONDS` | `6.0` | cache interval (s) for slow sensors (NVMe, PSU VRM/fan/12V, disk free); `0` disables |
 | `DECK_BRIGHTNESS` | `70` | deck brightness 0–100 |
 | `DECK_PEAK_WINDOW` | `3600` | horizon of the `MAX` keys, in seconds |
 | `DECK_GPU_INDEX` | `0` | GPU index passed to `nvidia-smi -i` |

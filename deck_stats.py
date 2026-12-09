@@ -40,6 +40,7 @@ Everything machine-specific is either auto-detected (sensors, fonts, RAPL) or
 overridable through the environment:
 
   DECK_UPDATE_SECONDS  refresh interval, default 1.5
+  DECK_SLOW_SECONDS    cache interval for slow sensors in seconds, default 6.0
   DECK_BRIGHTNESS      deck brightness 0-100, default 70
   DECK_PEAK_WINDOW     horizon of the MAX keys in seconds, default 3600
   DECK_GPU_INDEX       GPU index for nvidia-smi -i, default 0
@@ -53,6 +54,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict, deque, namedtuple
 from datetime import datetime
@@ -83,8 +85,10 @@ def _env_num(name, default, cast=float, low=None, high=None):
 
 
 UPDATE_SECONDS = _env_num("DECK_UPDATE_SECONDS", 1.5, low=0.1)
+SLOW_SENSOR_SECONDS = _env_num("DECK_SLOW_SECONDS", 6.0, low=0.0)
 BRIGHTNESS = _env_num("DECK_BRIGHTNESS", 70, int, low=0, high=100)
 PEAK_WINDOW = _env_num("DECK_PEAK_WINDOW", 3600.0, low=1.0)   # rolling peak horizon (s)
+HISTORY_LEN = 40            # samples kept per key (~1 min at 1.5 s)
 GPU_INDEX = _env_num("DECK_GPU_INDEX", 0, int, low=0)
 GPU_FAIL_LIMIT = 3
 GPU_COOLDOWN_S = 60.0
@@ -492,6 +496,30 @@ def _disk_usage(path: str = "/"):
     return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
 
 
+class Sample(dict):
+    """Sample dictionary supporting lazy on-demand readers for unused sensors.
+
+    Unused sensors (such as psu_fan_rpm) stay wired and readable via s[key] or
+    s.get(key) without paying their sysfs/USB polling cost on every tick.
+    """
+
+    def __init__(self, data, lazy=None):
+        super().__init__(data)
+        self._lazy = dict(lazy) if lazy else {}
+
+    def __missing__(self, key):
+        if key in self._lazy:
+            val = self._lazy.pop(key)()
+            self[key] = val
+            return val
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        if key in self or key in self._lazy:
+            return self[key]
+        return default
+
+
 class App:
     """Keeps state between samples (peaks, rates, RAPL)."""
 
@@ -502,12 +530,23 @@ class App:
         }
         # (row, col) -> recent numeric values, for the sparklines
         self.history = defaultdict(lambda: deque(maxlen=HISTORY_LEN))
+        self._slow_cache = {}
         self._gpu_fails = 0
         self._gpu_park_until = -math.inf
         self._lost_hwmons = set()
         self._hwmon_probe_t = -math.inf
 
     # --- data sources ---
+
+    def _cached(self, key, t_now, ttl, reader):
+        """Return a cached sensor reading until ttl seconds have elapsed."""
+        if ttl > 0 and key in self._slow_cache:
+            cached_t, cached_val = self._slow_cache[key]
+            if (t_now - cached_t) < ttl:
+                return cached_val
+        val = reader()
+        self._slow_cache[key] = (t_now, val)
+        return val
 
     def _read_gpu(self, t_now):
         """Read GPU telemetry with backoff when nvidia-smi persistently fails."""
@@ -557,18 +596,24 @@ class App:
             nvmes = nvme_hwmons()
             if nvmes:
                 NVMES = nvmes
+                self._slow_cache.pop("nvme_temps", None)
                 self._lost_hwmons.discard("nvme")
                 print(f"[hwmon] re-detected nvme: {len(nvmes)} drive(s)", file=sys.stderr)
         if "psu" in self._lost_hwmons:
             psu = find_hwmon("corsairpsu", "corsair-psu")
             if psu is not None:
                 CORSAIR = psu
+                for k in ("psu_vrm", "psu_fan_pct", "rail12"):
+                    self._slow_cache.pop(k, None)
                 self._lost_hwmons.discard("psu")
                 print(f"[hwmon] re-detected psu: {psu.name}", file=sys.stderr)
 
     def sample(self):
         t = time.monotonic()
         self._refresh_hwmons(t)
+        ttl = SLOW_SENSOR_SECONDS
+        disk_free, disk_total = self._cached(
+            "disk_usage", t, ttl, _disk_usage)
         s = {
             "t": t,
             "cpu_pct": psutil.cpu_percent(None),
@@ -580,21 +625,31 @@ class App:
             # one slot per drive, None when that drive is not reporting: keeps
             # every temperature aligned with its controller instead of shifting
             # the whole list when a sensor goes away
-            "nvme_temps": [hwmon_scaled(n, "temp1_input", 1000)
-                           for n in NVMES],
+            "nvme_temps": self._cached(
+                "nvme_temps", t, ttl,
+                lambda: [hwmon_scaled(n, "temp1_input", 1000) for n in NVMES]),
             "psu_w": hwmon_scaled(CORSAIR, "power1_input", 1e6),
-            "psu_vrm": hwmon_scaled(CORSAIR, "temp1_input", 1000),
-            "psu_fan_pct": hwmon_scaled(CORSAIR, "pwm1", 2.55),  # 0-255 -> %
-            "psu_fan_rpm": hwmon_value(CORSAIR, "fan1_input"),
-            "rail12": hwmon_scaled(CORSAIR, "in1_input", 1000),
+            "psu_vrm": self._cached(
+                "psu_vrm", t, ttl,
+                lambda: hwmon_scaled(CORSAIR, "temp1_input", 1000)),
+            "psu_fan_pct": self._cached(
+                "psu_fan_pct", t, ttl,
+                lambda: hwmon_scaled(CORSAIR, "pwm1", 2.55)),  # 0-255 -> %
+            "rail12": self._cached(
+                "rail12", t, ttl,
+                lambda: hwmon_scaled(CORSAIR, "in1_input", 1000)),
             "ram": psutil.virtual_memory(),
             "swap": psutil.swap_memory(),
             "load": _loadavg(),
+            "disk_free": disk_free,
+            "disk_total": disk_total,
         }
         s["net_rx"], s["net_tx"] = _net_io()
         s["disk_r"], s["disk_w"] = _disk_io()
-        s["disk_free"], s["disk_total"] = _disk_usage()
-        return s
+        return Sample(s, lazy={
+            # Avoid a ~2 ms USB control transfer every tick while no key shows RPM.
+            "psu_fan_rpm": lambda: hwmon_value(CORSAIR, "fan1_input"),
+        })
 
     @staticmethod
     def _cpu_clk():
@@ -655,10 +710,10 @@ class App:
         Samples older than the horizon are dropped, so a single hot spike does
         not pin the MAX key forever.
         """
-        window = self.st["peaks"].setdefault(key, [])
+        window = self.st["peaks"].setdefault(key, deque())
         cutoff = t_now - PEAK_WINDOW
         while window and window[0][0] < cutoff:
-            window.pop(0)
+            window.popleft()
         if value is not None:
             window.append((t_now, value))
         return max((v for _, v in window), default=None)
@@ -686,6 +741,7 @@ APP = App()
 
 # Set by the SIGTERM/SIGINT handler; checked by the render loop.
 _STOP = False
+_STOP_EVENT = threading.Event()
 
 def _nvme_temp(s, index):
     """Temperature of the index-th NVMe drive, None when it has no reading."""
@@ -762,7 +818,6 @@ HISTORY_KEYS = {
     (3, 2),     # READ
     (3, 3),     # WRITE
 }
-HISTORY_LEN = 40            # samples kept per key (~1 min at 1.5 s)
 
 # Top-right unit, drawn in COL_TITLE at size 11 when it fits next to the label.
 UNITS = {
@@ -1056,7 +1111,10 @@ def run(deck):
     psutil.cpu_percent(None)  # calibrate the first sample
     psutil.cpu_percent(None, percpu=True)  # separate baseline for CORE
 
+    if not _STOP:
+        _STOP_EVENT.clear()
     pushed = {}                                 # key -> frame on the key now
+    rendered = {}                               # key -> last rendered input spec
     next_tick = time.monotonic()
     try:
         while not _STOP:
@@ -1072,15 +1130,27 @@ def run(deck):
                     if isinstance(value, (int, float)):
                         APP.history[(row, col)].append(float(value))
                     history = APP.history[(row, col)]
+                unit = UNITS.get((row, col))
+                sub = resolve_sub(row, col, s)
+                key = row * COLS + col
+                spec_val = ((value[0], fmt_uptime(value[1]))
+                            if kind == "clock" and value is not None else value)
+                spec = (label, kind, spec_val, warn, crit, unit, sub,
+                        tuple(history) if history else None)
+                if key in pushed and rendered.get(key) == spec:
+                    continue
                 img = render_key(label, kind, value, warn, crit,
                                  cell=(row, col),
-                                 unit=UNITS.get((row, col)),
-                                 sub=resolve_sub(row, col, s),
+                                 unit=unit,
+                                 sub=sub,
                                  history=history)
-                key = row * COLS + col
                 try:
-                    push_key(deck, pushed, key,
-                             PILHelper.to_native_key_format(deck, img))
+                    native = PILHelper.to_native_key_format(deck, img)
+                finally:
+                    img.close()
+                try:
+                    push_key(deck, pushed, key, native)
+                    rendered[key] = spec
                 except Exception as e:
                     print(f"[deck] set_key_image({key}): {e}", file=sys.stderr)
                     raise
@@ -1091,7 +1161,8 @@ def run(deck):
             if delay < 0:                    # fell behind: resync, no bursts
                 next_tick = time.monotonic()
                 delay = 0
-            time.sleep(delay)
+            if not _STOP and delay > 0:
+                _STOP_EVENT.wait(delay)
     finally:
         # leaving the keys lit on stale numbers looks like a live dashboard
         try:
@@ -1105,6 +1176,7 @@ def _graceful_sigterm(signum, frame):
     """Request a clean shutdown: the main loop exits and blanks the deck."""
     global _STOP
     _STOP = True
+    _STOP_EVENT.set()
 
 
 def _shutdown(deck, code: int = 0):
@@ -1164,11 +1236,12 @@ def main():
                           "retrying in 3s...")
                 else:
                     print("No Stream Deck found, retrying in 3s...")
-                time.sleep(3)
+                _STOP_EVENT.wait(3)
                 continue
             if not deck.is_open():
                 deck.open()
             run(deck)                     # returns once _STOP is set
+            deck = None                   # run()'s finally already blanked it
         except Exception as e:
             print(f"Error: {type(e).__name__}: {e}", file=sys.stderr)
             if deck is not None:
@@ -1177,7 +1250,7 @@ def main():
                 except Exception:
                     pass
             deck = None
-            time.sleep(3)
+            _STOP_EVENT.wait(3)
 
     _shutdown(deck)
 
