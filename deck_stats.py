@@ -22,7 +22,7 @@ Key layout (96x96 px):
 Graphic rules:
   - 4-6 char label on top, large centered value, unit inside the value (45° 66W 3.7G)
   - a unit in the top-right corner only for values that carry no unit of their
-    own (MB/s rates); it is dropped when it would collide with the label
+    own (B/s rates); it is dropped when it would collide with the label
   - bar only on UTIL/VRAM/RAM/SWAP/FAN %  (bottom zone, priority over the rest)
   - a sub-line carries the total (MEM, DSK), the 5 min load (LOAD) or the
     uptime under the clock (TIME)
@@ -369,14 +369,14 @@ def _net_io():
             for line in f:
                 if ":" not in line:
                     continue
-                iface, data = line.split(":")
+                iface, data = line.split(":", 1)
                 if iface.strip() in ("lo",):
                     continue
                 fields = data.split()
                 rx += int(fields[0])
                 tx += int(fields[8])
     except (OSError, ValueError, IndexError):
-        pass
+        return None, None
     return rx, tx
 
 
@@ -402,7 +402,7 @@ def _disk_io():
                 read += int(parts[5]) * SECTOR
                 write += int(parts[9]) * SECTOR
     except (OSError, ValueError, IndexError):
-        pass
+        return None, None
     return read, write
 
 
@@ -435,8 +435,6 @@ class App:
         }
         # (row, col) -> recent numeric values, for the sparklines
         self.history = defaultdict(lambda: deque(maxlen=HISTORY_LEN))
-        self.psu_w_last = None
-        self.gpu_power_last = None
 
     # --- data sources ---
 
@@ -457,7 +455,7 @@ class App:
                            for n in NVMES],
             "psu_w": hwmon_scaled(CORSAIR, "power1_input", 1e6),
             "psu_vrm": hwmon_scaled(CORSAIR, "temp1_input", 1000),
-            "psu_fan_pct": hwmon_value(CORSAIR, "pwm1"),
+            "psu_fan_pct": hwmon_scaled(CORSAIR, "pwm1", 2.55),  # 0-255 -> %
             "psu_fan_rpm": hwmon_value(CORSAIR, "fan1_input"),
             "rail12": hwmon_scaled(CORSAIR, "in1_input", 1000),
             "ram": psutil.virtual_memory(),
@@ -467,9 +465,6 @@ class App:
         s["net_rx"], s["net_tx"] = _net_io()
         s["disk_r"], s["disk_w"] = _disk_io()
         s["disk_free"], s["disk_total"] = _disk_usage()
-        # kept for cpu_pwr()'s PSU - GPU fallback
-        self.psu_w_last = s["psu_w"]
-        self.gpu_power_last = (s["gpu"] or {}).get("power")
         return s
 
     @staticmethod
@@ -493,8 +488,10 @@ class App:
     def cpu_pwr(self, s):
         """CPU package power from RAPL.
 
-        Fallback when RAPL is unreadable or not warmed up yet: PSU total minus
-        GPU draw, i.e. the rest of the system (the key stays labelled PWR).
+        On the warm-up tick (when RAPL reads a baseline for the first time),
+        returns None rather than mixing in the fallback metric. Fallback when
+        RAPL is missing or unreadable: PSU total minus GPU draw (clamped to
+        >= 0).
         """
         e = None
         if RAPL is not None:
@@ -507,7 +504,9 @@ class App:
         prev, prev_t = self.st["rapl"], self.st["rapl_t"]
         self.st["rapl"], self.st["rapl_t"] = e, t
 
-        if e is not None and prev is not None and prev_t is not None:
+        if e is not None:
+            if prev is None or prev_t is None:
+                return None
             de, dt = e - prev, t - prev_t
             if de < 0 and RAPL_RANGE:        # counter wrap-around
                 de += RAPL_RANGE
@@ -515,9 +514,10 @@ class App:
                 return de / dt / 1e6         # uJ -> W
             return None
 
-        psu, gpu = self.psu_w_last, self.gpu_power_last
-        if psu is not None and gpu:
-            return psu - gpu
+        psu = s.get("psu_w")
+        gpu = (s.get("gpu") or {}).get("power")
+        if psu is not None and gpu is not None:
+            return max(0.0, psu - gpu)
         return None
 
     def peak(self, key, value, t_now):
@@ -536,12 +536,17 @@ class App:
 
     def rate(self, key, value_now, t_now):
         """Rate from a cumulative counter (bytes/s)."""
+        if value_now is None:
+            return None
         prev = self.st.get(key)
         self.st[key] = (value_now, t_now)
         if prev is None:
             return None
+        delta = value_now - prev[0]
+        if delta < 0:
+            return None
         dt = t_now - prev[1]
-        return (value_now - prev[0]) / dt if dt > 0 else 0.0
+        return delta / dt if dt > 0 else 0.0
 
 
 # ---------------- Widgets ----------------
@@ -632,10 +637,10 @@ HISTORY_LEN = 40            # samples kept per key (~1 min at 1.5 s)
 
 # Top-right unit, drawn in COL_TITLE at size 11 when it fits next to the label.
 UNITS = {
-    (3, 0): "MB/s",     # DOWN
-    (3, 1): "MB/s",     # UP
-    (3, 2): "MB/s",     # READ
-    (3, 3): "MB/s",     # WRITE
+    (3, 0): "B/s",      # DOWN
+    (3, 1): "B/s",      # UP
+    (3, 2): "B/s",      # READ
+    (3, 3): "B/s",      # WRITE
 }
 
 # Bottom-zone sub-line: callable(App, sample) -> str | None. None means "draw
@@ -692,7 +697,7 @@ def print_layout():
 # ---------------- Formatting ----------------
 
 def fmt_rate(bps):
-    if bps is None:
+    if bps is None or bps < 0:
         return "--"
     if bps >= 1e9:
         return f"{bps / 1e9:.1f}G"
@@ -700,7 +705,7 @@ def fmt_rate(bps):
         return f"{bps / 1e6:.1f}M"
     if bps >= 1e3:
         return f"{bps / 1e3:.0f}K"
-    return f"{bps:.0f}B"
+    return f"{bps:.0f}"
 
 
 def fmt_uptime(sec):
@@ -747,11 +752,6 @@ def rail_color(value):
         return COL_OFF
     dev_pct = abs(value - RAIL12_NOMINAL) / RAIL12_NOMINAL * 100.0
     return ratio_color(dev_pct, RAIL12_WARN_PCT, RAIL12_CRIT_PCT)
-
-
-# Kinds whose value is compared against crit/warn, and so can tint the key
-# background when the threshold is crossed.
-TINTED_KINDS = ("pct", "temp", "peak", "w")
 
 
 def resolve_sub(row, col, s):
@@ -842,9 +842,7 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
 
     # A key that reached its critical threshold gets a dark red background so
     # the state is visible from across the room, not just from the glyph color.
-    bg = COL_BG
-    if crit and kind in TINTED_KINDS and value is not None and value >= crit:
-        bg = COL_BG_CRIT
+    bg = COL_BG_CRIT if color == COL_CRIT else COL_BG
 
     img = Image.new("RGB", (KEY_W, KEY_H), bg)
     d = ImageDraw.Draw(img)
@@ -1115,18 +1113,18 @@ def preview():
     APP.st["disk_r"] = (0, s["t"])
     APP.st["disk_w"] = (0, s["t"])
     APP.history.clear()
-    # prime the CPU power fallback (PSU total - GPU) so the key is not blank
-    APP.psu_w_last = s["psu_w"]
-    APP.gpu_power_last = s["gpu"]["power"]
 
     key_imgs = []
     grid = Image.new("RGB", (COLS * KEY_W, 4 * KEY_H), (0, 0, 0))
     for row, col, label, kind, getter, warn, crit in WIDGETS:
-        value = getter(APP, s)
-        if kind == "rate":
+        if (row, col) == (0, 4):
+            value = s["psu_w"] - s["gpu"]["power"]
+        elif kind == "rate":
             value = 1.2e6 if "DOWN" in label or "READ" in label else 45e3
-        if kind == "clock":
+        elif kind == "clock":
             value = ("08:45", 3 * 86400 + 4 * 3600)
+        else:
+            value = getter(APP, s)
         history = None
         if (row, col) in HISTORY_KEYS and isinstance(value, (int, float)):
             APP.history[(row, col)].extend(

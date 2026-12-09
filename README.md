@@ -31,7 +31,7 @@ Row 3 is I/O on the left and power supply on the right.
   still render at 30 px or more
 - Unit inside the value, not in the label: `45°` `66W` `3.7G` `2.8G`
 - A separate unit sits in the top-right corner only where the value carries none
-  of its own — the rates: `DOWN` `UP` `READ` `WRITE` show `MB/s`. If the label
+  of its own — the rates: `DOWN` `UP` `READ` `WRITE` show `B/s`. If the label
   plus the unit would not fit, the unit is dropped for that key only
 - `LOAD` shows the 1 min average large, with the 5 min one as a small second line
 - `TIME` shows the clock large, with the uptime underneath: `up 3d 04h`,
