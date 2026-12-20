@@ -57,7 +57,7 @@
 | Group | Sources |
 |---|---|
 | CPU | `psutil.cpu_percent` (UTIL average, CORE busiest thread), `/proc/loadavg` (LOAD, 1 and 5 min), `k10temp` or `coretemp` hwmon (TEMP, CCD1), RAPL (PWR), cpufreq (max core CLK) |
-| GPU | `nvidia-smi` (util, temp, VRAM, power, fan, clock) |
+| GPU | NVML via `ctypes` (util, temp, VRAM, power, fan, clock); `nvidia-smi` fallback |
 | SYSTEM | RAM/swap (`psutil.virtual_memory`, `psutil.swap_memory`), NVMe hwmon temperatures (NV1–NV3), `os.statvfs("/")` (DSK: free space) |
 | I/O | `/proc/net/dev` (DOWN, UP — physical NICs preferred), `/proc/diskstats` (READ, WRITE) |
 | PSU | `corsairpsu` hwmon *(optional: power, VRM, fan, 12 V rail)* |
@@ -70,8 +70,9 @@ the first log line (`Sensors: {...}`). Missing sensors simply render `--`.
 ## Implementation notes
 
 - Fixed-rate loop: the interval is measured with `time.monotonic()`, so slow
-  ticks do not accumulate drift. `nvidia-smi` costs ~11–20 ms per tick (measured,
-  see [Performance & Benchmarks](performance.md)).
+  ticks do not accumulate drift. The GPU read costs ~0.5 ms via NVML (measured,
+  see [Performance & Benchmarks](performance.md)); `nvidia-smi` is only the
+  fallback route, so no subprocess is spawned per tick.
 - `CLK` is the highest current core clock across all cores (`scaling_cur_freq`),
   not `cpu0`: the sampler's own core is a poor proxy for boost.
 - `MAX` is a rolling peak over `DECK_PEAK_WINDOW`, not an all-time maximum, so
@@ -93,12 +94,12 @@ the first log line (`Sensors: {...}`). Missing sensors simply render `--`.
   with a fixed slot the silent drive shows `--` and the others stay put.
 - Unused sensors (such as `psu_fan_rpm` / `fan1_input`) are wrapped in a lazy
   `Sample` reader so they stay wired in code without being polled every tick.
-- In the GPU row, an `nvidia-smi` field the driver cannot read (`[N/A]`,
-  `[Not Supported]`) is a missing value, not a read failure: that key shows
+- In the GPU row, a field the driver cannot read (NVML `NOT_SUPPORTED` /
+  `nvidia-smi` `[N/A]`) is a missing value, not a read failure: that key shows
   `--`, the rest of the row stays live and nothing is logged every tick. Only
-  a read that genuinely failed (timeout, missing binary, short CSV row) blanks
-  the whole GPU block; after 3 consecutive failures, `nvidia-smi` backs off for
-  60 s.
+  a read that genuinely failed (NVML fatal error, timeout, missing binary,
+  short CSV row) blanks the whole GPU block; each route backs off for 60 s
+  after 3 consecutive failures and is then probed once.
 - Each key checks its render input `spec` first (skipping PIL rendering and
   JPEG encoding when unchanged), and `push_key()` compares the **encoded bytes**
   with the frame currently on the key. The caches belong to one connection cycle

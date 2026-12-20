@@ -48,11 +48,13 @@ overridable through the environment:
   DECK_SLOW_SECONDS    cache interval for slow sensors in seconds, default 6.0
   DECK_BRIGHTNESS      deck brightness 0-100, default 70
   DECK_PEAK_WINDOW     horizon of the MAX keys in seconds, default 3600
-  DECK_GPU_INDEX       GPU index for nvidia-smi -i, default 0
+  DECK_GPU_INDEX       GPU index for NVML / nvidia-smi -i, default 0
+  DECK_GPU_BACKEND     auto (NVML, nvidia-smi fallback) | nvml | smi, default auto
   DECK_GPU_POWER_MAX   GPU board power limit in W, default 550
   DECK_PSU_POWER_MAX   PSU rated output in W, default 650
 """
 
+import ctypes
 import functools
 import math
 import os
@@ -97,6 +99,9 @@ BRIGHTNESS_LEVELS = (100, 70, 25, 0)
 PEAK_WINDOW = _env_num("DECK_PEAK_WINDOW", 3600.0, low=1.0)   # rolling peak horizon (s)
 HISTORY_LEN = 40            # samples kept per key (~1 min at 1.5 s)
 GPU_INDEX = _env_num("DECK_GPU_INDEX", 0, int, low=0)
+GPU_BACKEND = os.environ.get("DECK_GPU_BACKEND", "auto").strip().lower()
+if GPU_BACKEND not in ("auto", "nvml", "smi"):
+    GPU_BACKEND = "auto"  # auto: NVML first, nvidia-smi fallback; smi: subprocess only
 GPU_FAIL_LIMIT = 3
 GPU_COOLDOWN_S = 60.0
 HWMON_REPROBE_S = 15.0
@@ -395,9 +400,10 @@ def _f(x):
         return None
 
 
-def gpu_read():
+def gpu_read_smi():
     """GPU data from nvidia-smi (one subprocess per tick, ~11 ms measured).
 
+    Fallback route only: the primary read is NVML via ctypes (see Nvml).
     Only the individual fields are forgiving: a read that genuinely failed
     (timeout, binary missing, non-zero exit, short row) still raises into the
     except below and returns None, which is the right signal to blank every GPU
@@ -424,6 +430,267 @@ def gpu_read():
             "power": _f(p), "mem_used": _f(mu), "mem_total": _f(mt),
             "clk": None if clk_mhz is None else clk_mhz / 1000.0,  # MHz -> GHz
         }
+    except Exception as e:
+        print(f"[gpu] nvidia-smi read error: {e}", file=sys.stderr)
+        return None
+
+
+# ---------------- NVML via ctypes (no dependency) ----------------
+# Same libnvidia-ml.so nvidia-smi links, loaded in-process: ~0.5 ms per read
+# instead of a fork/exec per tick. Validated against nvidia-smi by
+# experiments/nvml_ab.py (value parity within tolerance, RSS +~26 MB once
+# mapped). nvidia-smi stays as the fallback route.
+
+class NvmlError(Exception):
+    """A field NVML cannot provide: the same thing [N/A] means from nvidia-smi."""
+
+
+class NvmlFatal(Exception):
+    """NVML itself is broken (driver not loaded, handle gone): use nvidia-smi."""
+
+
+NVML_OK = 0
+NVML_ERROR_NOT_SUPPORTED = 3
+NVML_ERROR_NO_PERMISSION = 8
+NVML_ERROR_NOT_FOUND = 11
+NVML_FATAL = {1, 9, 13, 14, 999}          # uninitialized, driver not loaded,
+#                                          insuring, power, unknown
+NVML_TEMPERATURE_GPU = 0
+NVML_CLOCK_GRAPHICS = 0
+
+
+class NvmlUtil(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class NvmlMemory(ctypes.Structure):
+    """nvmlMemory_t: the order is total, free, used (not total/used/free).
+
+    Getting it wrong is silent: "used" then holds the free bytes, which on a
+    busy GPU reads as a couple of hundred MB instead of tens of gigabytes.
+    """
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                ("used", ctypes.c_ulonglong)]
+
+
+class NvmlMemoryV2(ctypes.Structure):
+    """nvmlMemory_v2_t: version, total, reserved, free, used.
+
+    nvidia-smi's memory.used excludes the memory the driver reserves for
+    itself, which the legacy v1 "used" field counts: on this driver the two
+    differ by a constant 438 MiB. v2's "used" is the number nvidia-smi prints.
+    """
+    _fields_ = [("version", ctypes.c_uint), ("total", ctypes.c_ulonglong),
+                ("reserved", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                ("used", ctypes.c_ulonglong)]
+
+
+NVML_MEMORY_V2 = 0x02000028          # (2 << 24) | sizeof(nvmlMemory_v2_t)
+
+
+class Nvml:
+    """The handful of libnvidia-ml entry points the GPU row needs.
+
+    Init happens once, outside the update loop; every read after that is a
+    plain function call into the already-mapped library.
+    """
+
+    def __init__(self, index: int = 0):
+        self.index = index
+        self.handle = None
+        self.lib = None
+        self.mem_v2 = None
+
+    def open(self):
+        self.lib = ctypes.CDLL("libnvidia-ml.so.1")
+        for name, argtypes in (
+            ("nvmlInit_v2", []),
+            ("nvmlDeviceGetHandleByIndex_v2", [ctypes.c_uint,
+                                               ctypes.POINTER(ctypes.c_void_p)]),
+            ("nvmlDeviceGetTemperature", [ctypes.c_void_p, ctypes.c_int,
+                                          ctypes.POINTER(ctypes.c_uint)]),
+            ("nvmlDeviceGetUtilizationRates", [ctypes.c_void_p,
+                                               ctypes.POINTER(NvmlUtil)]),
+            ("nvmlDeviceGetFanSpeed", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]),
+            ("nvmlDeviceGetPowerUsage", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]),
+            ("nvmlDeviceGetMemoryInfo", [ctypes.c_void_p,
+                                         ctypes.POINTER(NvmlMemory)]),
+            ("nvmlDeviceGetClockInfo", [ctypes.c_void_p, ctypes.c_int,
+                                        ctypes.POINTER(ctypes.c_uint)]),
+            ("nvmlShutdown", []),
+        ):
+            try:
+                fn = getattr(self.lib, name)
+            except AttributeError:
+                raise NvmlFatal(f"{name} missing") from None
+            fn.argtypes = argtypes
+            fn.restype = ctypes.c_int
+        # v2 reports the same memory.used nvidia-smi prints; older drivers
+        # only have v1, whose used counts the driver's reserved memory too
+        self.mem_v2 = None
+        try:
+            fn2 = self.lib.nvmlDeviceGetMemoryInfo_v2
+        except AttributeError:
+            pass
+        else:
+            fn2.argtypes = [ctypes.c_void_p, ctypes.POINTER(NvmlMemoryV2)]
+            fn2.restype = ctypes.c_int
+            self.mem_v2 = fn2
+        self._check(self.lib.nvmlInit_v2())
+        h = ctypes.c_void_p()
+        self._check(self.lib.nvmlDeviceGetHandleByIndex_v2(self.index,
+                                                           ctypes.byref(h)))
+        self.handle = h
+        self.read()                      # first call warms the driver path
+
+    def close(self):
+        try:
+            self.lib.nvmlShutdown()
+        except Exception:
+            pass
+
+    def _check(self, rc):
+        if rc == NVML_OK:
+            return
+        if rc in (NVML_ERROR_NOT_SUPPORTED, NVML_ERROR_NO_PERMISSION,
+                  NVML_ERROR_NOT_FOUND):
+            raise NvmlError(f"nvml rc={rc}")
+        raise NvmlFatal(f"nvml rc={rc}")
+
+    def read(self) -> dict:
+        """Same keys/units as gpu_read_smi; missing field -> None."""
+        out = ctypes.c_uint()
+
+        def field(fn, *extra):
+            try:
+                self._check(fn(self.handle, *extra, ctypes.byref(out)))
+                return out.value
+            except NvmlError:
+                return None
+
+        temp = field(self.lib.nvmlDeviceGetTemperature, NVML_TEMPERATURE_GPU)
+        util = NvmlUtil()
+        try:
+            self._check(self.lib.nvmlDeviceGetUtilizationRates(self.handle,
+                                                               ctypes.byref(util)))
+            gpu_util = util.gpu
+        except NvmlError:
+            gpu_util = None
+        fan = field(self.lib.nvmlDeviceGetFanSpeed)
+        power = field(self.lib.nvmlDeviceGetPowerUsage)          # mW
+        mem = NvmlMemoryV2() if self.mem_v2 else NvmlMemory()
+        try:
+            if self.mem_v2:
+                mem.version = NVML_MEMORY_V2
+                self._check(self.mem_v2(self.handle, ctypes.byref(mem)))
+            else:
+                self._check(self.lib.nvmlDeviceGetMemoryInfo(self.handle,
+                                                             ctypes.byref(mem)))
+            used, total = mem.used, mem.total
+        except NvmlError:
+            used = total = None
+        clk = field(self.lib.nvmlDeviceGetClockInfo, NVML_CLOCK_GRAPHICS)
+
+        return {
+            "temp": None if temp is None else float(temp),
+            "util": None if gpu_util is None else float(gpu_util),
+            "fan": None if fan is None else float(fan),
+            # nvidia-smi prints watts with its own rounding: keep the same scale
+            "power": None if power is None else power / 1000.0,
+            # nvidia-smi reports MiB, NVML bytes
+            "mem_used": None if used is None else used / 1024 ** 2,
+            "mem_total": None if total is None else total / 1024 ** 2,
+            "clk": None if clk is None else clk / 1000.0,        # MHz -> GHz
+        }
+
+
+class GpuSource:
+    """NVML when it works, nvidia-smi when it does not, without per-tick churn.
+
+    Persistent failures back off: after GPU_FAIL_LIMIT consecutive errors a
+    route is parked for GPU_COOLDOWN_S and probed once, instead of being
+    retried (and failing) on every tick. So a broken NVML never turns into
+    "failed NVML call + subprocess" every 1.5 s, and a missing nvidia-smi
+    binary never spawns a process every tick either.
+    """
+
+    def __init__(self, nvml=None, smi=gpu_read_smi, fail_limit=GPU_FAIL_LIMIT,
+                 cooldown=GPU_COOLDOWN_S, log=None, now=time.monotonic):
+        self.nvml, self.smi = nvml, smi
+        self.fail_limit, self.cooldown = fail_limit, cooldown
+        self.log = log or (lambda m: print(m, file=sys.stderr))
+        self.now = now
+        self.nvml_fails = self.smi_fails = 0
+        self.park_nvml_until = self.park_smi_until = -math.inf
+        self.spawns = 0
+
+    def read(self):
+        t = self.now()
+        if self.nvml is not None and t >= self.park_nvml_until:
+            try:
+                value = self.nvml.read()
+                self.nvml_fails = 0
+                return value
+            except (NvmlFatal, OSError) as e:
+                self.nvml_fails += 1
+                if self.nvml_fails >= self.fail_limit:
+                    self.park_nvml_until = t + self.cooldown
+                    self.nvml_fails = 0
+                    self.log(f"[gpu] NVML failed {self.fail_limit}x, "
+                             f"using nvidia-smi for {self.cooldown:.0f}s: {e}")
+        if self.smi is None or t < self.park_smi_until:
+            return None
+        try:
+            self.spawns += 1
+            value = self.smi()
+            if value is None:
+                raise RuntimeError("nvidia-smi returned nothing")
+            self.smi_fails = 0
+            return value
+        except Exception as e:
+            self.smi_fails += 1
+            if self.smi_fails >= self.fail_limit:
+                self.park_smi_until = t + self.cooldown
+                self.smi_fails = 0
+                self.log(f"[gpu] nvidia-smi failed {self.fail_limit}x, "
+                         f"no retry for {self.cooldown:.0f}s: {e}")
+            return None
+
+
+_GPU_SOURCE = None
+_GPU_SOURCE_T = -math.inf     # last NVML-open attempt (monotonic)
+
+
+def _get_gpu_source():
+    """Build the GpuSource once; retry a failed NVML open once per cooldown."""
+    global _GPU_SOURCE, _GPU_SOURCE_T
+    if _GPU_SOURCE is not None and (_GPU_SOURCE.nvml is not None
+                                   or GPU_BACKEND == "smi"):
+        return _GPU_SOURCE
+    now = time.monotonic()
+    if now - _GPU_SOURCE_T < GPU_COOLDOWN_S:
+        return _GPU_SOURCE or GpuSource(nvml=None, smi=None if GPU_BACKEND == "nvml" else gpu_read_smi)
+    _GPU_SOURCE_T = now
+    nvml = None
+    if GPU_BACKEND != "smi":
+        try:
+            nvml = Nvml(GPU_INDEX)
+            nvml.open()
+        except Exception as e:
+            print(f"[gpu] NVML unavailable ({e}); using nvidia-smi", file=sys.stderr)
+            nvml = None
+    _GPU_SOURCE = GpuSource(nvml=nvml,
+                            smi=None if GPU_BACKEND == "nvml" else gpu_read_smi)
+    return _GPU_SOURCE
+
+
+def gpu_read():
+    """GPU data: NVML via ctypes when available, nvidia-smi as fallback.
+
+    Returns the same dict as gpu_read_smi (None blanks every GPU key), so
+    callers never see which route answered."""
+    try:
+        return _get_gpu_source().read()
     except Exception as e:
         print(f"[gpu] read error: {e}", file=sys.stderr)
         return None
@@ -568,7 +835,7 @@ class App:
         return val
 
     def _read_gpu(self, t_now):
-        """Read GPU telemetry with backoff when nvidia-smi persistently fails."""
+        """Read GPU telemetry with backoff when the GPU read persistently fails."""
         if t_now < self._gpu_park_until:
             return None
         gpu = gpu_read()
@@ -579,7 +846,7 @@ class App:
         if self._gpu_fails >= GPU_FAIL_LIMIT:
             self._gpu_park_until = t_now + GPU_COOLDOWN_S
             self._gpu_fails = 0
-            print(f"[gpu] nvidia-smi failed {GPU_FAIL_LIMIT}x, "
+            print(f"[gpu] GPU read failed {GPU_FAIL_LIMIT}x, "
                   f"pausing checks for {GPU_COOLDOWN_S:.0f}s", file=sys.stderr)
         return None
 
@@ -862,7 +1129,7 @@ UNITS = {
 # Bottom-zone sub-line: callable(App, sample) -> str | None. None means "draw
 # nothing", which is also the answer for a missing sensor (never a fake total).
 SUBS = {
-    # GPU MEM: used / total VRAM, both from the same nvidia-smi sample
+    # GPU MEM: used / total VRAM, both from the same GPU sample
     (1, 7): lambda a, s: (
         f"/{s['gpu']['mem_total'] / 1024:.0f}G"
         if s["gpu"] and s["gpu"].get("mem_total") else None),

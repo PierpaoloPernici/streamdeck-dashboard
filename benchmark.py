@@ -86,19 +86,19 @@ def bench_sensors(app, iters):
     tbl = Table(f"sensor acquisition ({iters} samples)")
 
     # full sample(), nvidia-smi included (what run() actually pays per tick)
-    tbl.add("sample() total", timeit(app.sample, iters), "incl. nvidia-smi")
+    tbl.add("sample() total", timeit(app.sample, iters), "incl. GPU read")
 
     gpu_times = timeit(ds.gpu_read, iters, warmup=2)
-    med_gpu = tbl.add("gpu_read() nvidia-smi", gpu_times, "subprocess")
+    med_gpu = tbl.add("gpu_read() (NVML/smi)", gpu_times, "ctypes / subprocess")
 
-    # same sample() with the subprocess replaced by a dict return: the pure
-    # sysfs/psutil cost, i.e. what is left when nvidia-smi is taken out
+    # same sample() with the GPU read replaced by a dict return: the pure
+    # sysfs/psutil cost, i.e. what is left when the GPU read is taken out
     real_gpu = ds.gpu_read
     cached = real_gpu() or {}
     ds.gpu_read = lambda: cached
     try:
         sensors = timeit(app.sample, iters)
-        med_sensors = tbl.add("sample() without nvidia-smi", sensors,
+        med_sensors = tbl.add("sample() without GPU read", sensors,
                               "sysfs + psutil only")
     finally:
         ds.gpu_read = real_gpu
@@ -331,7 +331,7 @@ def main():
     med_deck = None if args.skip_deck else bench_deck(max(5, args.iters // 4))
 
     print("\n=== per-tick budget ===")
-    parts = [("sensors (sysfs+psutil)", med_sensors), ("nvidia-smi", med_gpu),
+    parts = [("sensors (sysfs+psutil)", med_sensors), ("GPU read (NVML/smi)", med_gpu),
              ("render 32 keys", med_render)]
     if med_deck:
         parts.append(("PIL -> native format x32", med_deck[1]))

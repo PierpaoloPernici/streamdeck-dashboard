@@ -139,13 +139,13 @@ def test_hwmon_attr_and_pwm_scaling():
         assert abs(ds.hwmon_scaled(psu, "pwm1", 2.55) - 100.0) < 1e-9
 
 
-def test_gpu_read_parsing_and_errors():
+def test_gpu_read_smi_parsing_and_errors():
     orig_run = subprocess.run
     try:
         subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(
             a[0], 0, stdout="62, 85, [N/A], 310.5, 10240, 32607, 2500\n", stderr=""
         )
-        g = ds.gpu_read()
+        g = ds.gpu_read_smi()
         assert g == {
             "temp": 62.0, "util": 85.0, "fan": None, "power": 310.5,
             "mem_used": 10240.0, "mem_total": 32607.0, "clk": 2.5,
@@ -156,7 +156,7 @@ def test_gpu_read_parsing_and_errors():
             stdout="50, 10, 30, 50.0, 1000, 16000, 1800\n70, 90, 80, 200.0, 8000, 16000, 2400\n",
             stderr="",
         )
-        g0 = ds.gpu_read()
+        g0 = ds.gpu_read_smi()
         assert g0["temp"] == 50.0 and g0["clk"] == 1.8
 
         for proc in (
@@ -164,13 +164,13 @@ def test_gpu_read_parsing_and_errors():
             subprocess.CompletedProcess([], 0, stdout="\n", stderr=""),
         ):
             subprocess.run = lambda *a, _p=proc, **kw: _p
-            assert ds.gpu_read() is None
+            assert ds.gpu_read_smi() is None
 
         def missing(*a, **kw):
             raise FileNotFoundError("nvidia-smi")
 
         subprocess.run = missing
-        assert ds.gpu_read() is None
+        assert ds.gpu_read_smi() is None
     finally:
         subprocess.run = orig_run
 
@@ -602,6 +602,95 @@ def test_key_press_brightness_pause_and_wake():
         ds.APP.st["peaks"].clear()
 
 
+def test_gpu_source_fallback_and_parking():
+    t = [1000.0]
+    now = lambda: t[0]  # noqa: E731
+    logs = []
+
+    class DeadNvml:
+        def __init__(self):
+            self.calls = 0
+
+        def read(self):
+            self.calls += 1
+            raise ds.NvmlFatal("driver not loaded")
+
+    def smi_ok():
+        return {"temp": 42.0}
+
+    src = ds.GpuSource(nvml=DeadNvml(), smi=smi_ok, log=logs.append, now=now)
+    for _ in range(10):
+        assert src.read() == {"temp": 42.0}
+        t[0] += 1.5
+    assert src.nvml.calls == ds.GPU_FAIL_LIMIT, src.nvml.calls
+    assert src.spawns == 10
+    assert logs and "NVML failed" in logs[0]
+
+    t[0] += ds.GPU_COOLDOWN_S + 1   # cooldown expires -> one probe
+    assert src.read() == {"temp": 42.0}
+    assert src.nvml.calls == ds.GPU_FAIL_LIMIT + 1
+
+    class BrokenSmi:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self):
+            self.calls += 1
+            raise FileNotFoundError("nvidia-smi: not found")
+
+    t[0] = 1000.0
+    src2 = ds.GpuSource(nvml=None, smi=BrokenSmi(), log=logs.append, now=now)
+    for _ in range(10):
+        assert src2.read() is None
+        t[0] += 1.5
+    assert src2.smi.calls == ds.GPU_FAIL_LIMIT, src2.smi.calls
+
+
+def test_nvml_read_conversions_and_errors():
+    def set_u(value, rc=0):
+        def fn(*a):
+            a[-1]._obj.value = value
+            return rc
+        return fn
+
+    def set_util(*a):
+        a[-1]._obj.gpu, a[-1]._obj.memory = 85, 40
+        return 0
+
+    def set_mem(*a):
+        m = a[-1]._obj
+        m.total, m.reserved, m.free, m.used = (
+            32607 * 1024 ** 2, 438 * 1024 ** 2, 1000 * 1024 ** 2,
+            10240 * 1024 ** 2)
+        return 0
+
+    class FakeLib:
+        nvmlDeviceGetTemperature = staticmethod(set_u(62))
+        nvmlDeviceGetUtilizationRates = staticmethod(set_util)
+        nvmlDeviceGetFanSpeed = staticmethod(set_u(30))
+        nvmlDeviceGetPowerUsage = staticmethod(set_u(310500))
+        nvmlDeviceGetClockInfo = staticmethod(set_u(2500))
+        nvmlDeviceGetMemoryInfo = staticmethod(set_u(0))
+
+    n = ds.Nvml(0)
+    n.handle, n.lib, n.mem_v2 = object(), FakeLib(), set_mem
+    assert n.read() == {
+        "temp": 62.0, "util": 85.0, "fan": 30.0, "power": 310.5,
+        "mem_used": 10240.0, "mem_total": 32607.0, "clk": 2.5,
+    }, n.read()
+    # unsupported field -> None for that key only, not a crash
+    n.lib.nvmlDeviceGetFanSpeed = staticmethod(set_u(0, ds.NVML_ERROR_NOT_SUPPORTED))
+    assert n.read()["fan"] is None
+    # fatal NVML error propagates so GpuSource can park the route
+    n.lib.nvmlDeviceGetTemperature = staticmethod(set_u(0, 9))
+    try:
+        n.read()
+    except ds.NvmlFatal:
+        pass
+    else:
+        raise AssertionError("expected NvmlFatal")
+
+
 def main():
     checks = [
         test_fmt_rate_and_uptime,
@@ -609,7 +698,9 @@ def main():
         test_spark_points_flat_and_varying,
         test_env_num_validation,
         test_hwmon_attr_and_pwm_scaling,
-        test_gpu_read_parsing_and_errors,
+        test_gpu_read_smi_parsing_and_errors,
+        test_gpu_source_fallback_and_parking,
+        test_nvml_read_conversions_and_errors,
         test_gpu_backoff_and_recovery,
         test_hwmon_reprobe_and_cache_invalidation,
         test_cpu_pwr_rapl_and_fallback,

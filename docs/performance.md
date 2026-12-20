@@ -112,19 +112,22 @@ refresh, which is the write traffic disappearing.
 devices — a subprocess, a PSU register, the HID endpoint — which is why the
 process uses under 1 % of a core. A rewrite in a compiled language would shrink
 the ~3–4.5 ms of PIL work, not the sensor reads and the USB push, so it buys
-nothing measurable here. The same question was asked of `nvidia-smi` itself:
-reading the GPU through NVML instead of the subprocess costs 0.5 ms instead of
-11–20 ms per tick, but mapping `libnvidia-ml` pulls the driver's state into the
-process and RSS jumps by ~25 MB (35 → 60 MB). Not worth it at 1.5 s, so
-`nvidia-smi` stays.
+nothing measurable here. The same question was asked of `nvidia-smi` itself, and the answer changed:
+the GPU is now read through NVML via `ctypes` (0.5 ms instead of 11–20 ms per
+tick, no fork/exec), with `nvidia-smi` kept as the fallback route — a broken
+NVML route is parked for 60 s after 3 failures and probed once, rather than
+paid for on every tick. The trade-off is real: mapping `libnvidia-ml` pulls
+the driver's state into the process and RSS jumps by ~25 MB (35 → 60 MB).
+`DECK_GPU_BACKEND=smi` restores the subprocess-only route. See
+`experiments/nvml_ab.py` for the A/B harness that measured both routes.
 
 ## Headroom & running benchmarks
 
 Headroom at faster refresh rates, *theoretical* (the measured per-tick time
 divided by the interval — the behaviour of the PSU and the USB endpoint at high
 rates is not benchmarked). With differential refresh and `DECK_SLOW_SECONDS=6.0`,
-a typical cached tick spends ~3.0 ms on sysfs/`psutil`, ~11–20 ms on
-`nvidia-smi`, and ~4–11 ms on differential render/USB (~20–34 ms total, ~2–3 %
+a typical cached tick spends ~3.0 ms on sysfs/`psutil`, ~0.5 ms on the
+NVML GPU read, and ~4–11 ms on differential render/USB (~20–34 ms total, ~2–3 %
 occupancy at 1.5 s; uncached ticks every 6 s still sit around 50–65 ms):
 
 | `DECK_UPDATE_SECONDS` | tick occupancy |

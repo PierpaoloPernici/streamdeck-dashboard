@@ -13,7 +13,7 @@
 
 Standalone Linux system monitor for **Elgato Stream Deck XL** (32 keys =
 4 rows × 8 columns). No Elgato host app or OpenDeck plugin required — plain
-Python, `psutil`, `hwmon`/RAPL, and `nvidia-smi`, with differential rendering
+Python, `psutil`, `hwmon`/RAPL, and NVML (with `nvidia-smi` fallback), with differential rendering
 and USB push.
 
 ## Layout
@@ -72,7 +72,8 @@ and preserved across `./install-service.sh` re-runs), via
 | `DECK_SLOW_SECONDS` | `6.0` | cache interval (s) for slow sensors (NVMe, PSU VRM/fan/12V, disk free); `0` disables |
 | `DECK_BRIGHTNESS` | `70` | initial deck brightness `0–100` |
 | `DECK_PEAK_WINDOW` | `3600` | rolling horizon of the `MAX` keys (s) |
-| `DECK_GPU_INDEX` | `0` | GPU index passed to `nvidia-smi -i` |
+| `DECK_GPU_INDEX` | `0` | GPU index for NVML / `nvidia-smi -i` |
+| `DECK_GPU_BACKEND` | `auto` | `auto` (NVML, `nvidia-smi` fallback), `nvml`, or `smi` (subprocess only) |
 | `DECK_GPU_POWER_MAX` | `550` | GPU board power limit (W); warn at 65 %, crit at 90 % |
 | `DECK_PSU_POWER_MAX` | `650` | PSU rated output (W); warn at 70 %, crit at 92 % |
 
