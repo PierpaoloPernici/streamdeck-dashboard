@@ -20,7 +20,7 @@ and USB push.
 
 ```
         0     1     2     3     4     5     6     7
-CPU     UTIL  TEMP  MAX   CLK   PWR   LOAD  CCD1  CORE
+CPU     UTIL  TEMP  MAX   CLK   PWR   LOAD  CCD   CORE
 GPU     UTIL  TEMP  MAX   CLK   PWR   FAN   VRAM  MEM
 SYSTEM  TIME  NV1   NV2   NV3   DSK   SWAP  RAM   MEM
 I/O+PSU DOWN  UP    READ  WRITE PSU   FAN   VRM   12V
@@ -93,7 +93,7 @@ your agent:
 ```bash
 .venv/bin/python deck_stats.py --preview   # render 8×4 preview to /tmp/deck_preview
 .venv/bin/python benchmark.py --help       # per-tick latency & soak breakdown
-.venv/bin/python test_deck_stats.py        # offline unit checks (16 tests)
+.venv/bin/python test_deck_stats.py        # offline unit checks (19 tests)
 .venv/bin/python test_differential.py      # offline differential push checks (7 tests)
 journalctl --user -u deck-stats -f         # live service logs
 ```

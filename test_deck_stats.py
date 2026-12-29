@@ -89,6 +89,13 @@ def test_spark_points_flat_and_varying():
     assert varying[-1] == (x1, y0)
     assert all(x0 <= x <= x1 and y0 <= y <= y1 for x, y in varying)
 
+    wobble = ds.spark_points([60.0, 61.0, 60.5], min_span=5.0)
+    wobble_ys = [y for _, y in wobble]
+    assert (max(wobble_ys) - min(wobble_ys)) < (y1 - y0) / 2.0
+
+    zero_rates = ds.spark_points([0.0, 0.0, 0.0], min_span=1024.0, floor=0.0)
+    assert all(abs(y - y1) < 1e-6 for _, y in zero_rates)
+
 
 def test_env_num_validation():
     key = "_TEST_DECK_ENV_NUM"
@@ -115,10 +122,12 @@ def test_hwmon_attr_and_pwm_scaling():
         k10.mkdir()
         (k10 / "temp1_label").write_text("Tctl\n")
         (k10 / "temp3_label").write_text("Tccd1\n")
+        (k10 / "temp4_label").write_text("Tccd2\n")
         assert ds.find_hwmon_attr(
             k10, "Tctl", "Tdie", "Package id 0", fallback="temp1_input"
         ) == "temp1_input"
         assert ds.find_hwmon_attr(k10, "Tccd1") == "temp3_input"
+        assert ds.find_hwmon_attr(k10, "Tccd2") == "temp4_input"
 
         core = root / "core"
         core.mkdir()
@@ -128,6 +137,7 @@ def test_hwmon_attr_and_pwm_scaling():
             core, "Tctl", "Tdie", "Package id 0", fallback="temp1_input"
         ) == "temp1_input"
         assert ds.find_hwmon_attr(core, "Tccd1") is None
+        assert ds.find_hwmon_attr(core, "Tccd2") is None
 
         psu = root / "psu"
         psu.mkdir()
@@ -691,10 +701,47 @@ def test_nvml_read_conversions_and_errors():
         raise AssertionError("expected NvmlFatal")
 
 
+def test_temppair_rendering():
+    for args, expected_bg in (
+        (("CCD", "temppair", (49.0, 46.0), 75, 90), ds.COL_BG),
+        (("CCD", "temppair", (49.0, 92.0), 75, 90), ds.COL_BG_CRIT),
+        (("CCD", "temppair", (92.0, 46.0), 75, 90), ds.COL_BG_CRIT),
+        (("CCD", "temppair", (None, 46.0), 75, 90), ds.COL_BG),
+        (("CCD", "temppair", (None, 92.0), 75, 90), ds.COL_BG_CRIT),
+        (("CCD", "temppair", (100.0, 100.0), 75, 90), ds.COL_BG_CRIT),
+        (("CCD", "temppair", (None, None), 75, 90), ds.COL_BG),
+        (("CCD", "temppair", (49.0, None), 75, 90), ds.COL_BG),
+        (("CCD", "temppair", (95.0, None), 75, 90), ds.COL_BG_CRIT),
+    ):
+        img = ds.render_key(*args)
+        try:
+            assert img.size == (ds.KEY_W, ds.KEY_H), (args, img.size)
+            assert img.getpixel((2, 20)) == expected_bg, (args, expected_bg)
+        finally:
+            img.close()
+
+    by_cell = {(w[0], w[1]): w for w in ds.WIDGETS}
+    row, col, label, kind, getter, warn, crit = by_cell[(0, 6)]
+    assert (row, col, label, kind, warn, crit) == (0, 6, "CCD", "temppair", 75, 90)
+    assert getter(ds.APP, {"ccd1_temp": 49.0, "ccd2_temp": 46.0}) == (49.0, 46.0)
+    assert getter(ds.APP, {"ccd1_temp": None, "ccd2_temp": 46.0}) == (None, 46.0)
+
+    # Preview must include ccd2_temp and render cleanly offline.
+    buf = io.StringIO()
+    orig_stdout = sys.stdout
+    try:
+        sys.stdout = buf
+        ds.preview()
+    finally:
+        sys.stdout = orig_stdout
+    assert "(0,6) CCD    temppair -> (49.0, 46.0)" in buf.getvalue()
+
+
 def main():
     checks = [
         test_fmt_rate_and_uptime,
         test_colors_and_crit_background,
+        test_temppair_rendering,
         test_spark_points_flat_and_varying,
         test_env_num_validation,
         test_hwmon_attr_and_pwm_scaling,

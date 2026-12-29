@@ -14,6 +14,10 @@
   of its own — the rates: `DOWN` `UP` `READ` `WRITE` show `B/s`. If the label
   plus the unit would not fit, the unit is dropped for that key only
 - `LOAD` shows the 1 min average large, with the 5 min one as a small second line
+- `CCD` shows `Tccd1` and `Tccd2` as two rows (`C1` / `C2`) with independent
+  threshold colors (and the critical background tint if either reaches `crit`),
+  falling back to a single centered temperature on single-CCD CPUs or `--` when
+  neither is available
 - `TIME` shows the clock large, with the uptime underneath: `up 3d 04h`,
   `up 4h 07m`, `up 12m`. Uptime comes from `psutil.boot_time()`, so it also
   covers suspend time (a `time.monotonic()` uptime would not)
@@ -28,9 +32,10 @@
   a soft area fill and current-value dot in the bottom zone of the keys that
   would otherwise leave it empty: CPU/GPU `TEMP`, CPU/GPU `PWR`, `PSU`, `DOWN`,
   `UP`, `READ`, `WRITE`. The bottom zone holds exactly one thing, in priority
-  order: bar → sub-line → sparkline. The line is scaled min-max over the window,
-  with a minimum span of 1 % of the value so a flat series stays flat instead of
-  blowing up sensor noise, and it is drawn in the key's current color
+  order: bar → sub-line → sparkline. The line is scaled min-max over the window
+  with per-kind minimum spans so small noise stays calm, `0`-anchored for rate
+  sparklines, and drawn in the key's current color (neutral gray for
+  white-valued keys)
 - A 4 px accent strip (3 px solid + 1 px fade) on the top edge of every key
   marks its group: blue = CPU row, violet = GPU row, cyan = SYSTEM row, gray =
   `TIME` (a clock, not a system metric) and the I/O keys, pink = the
@@ -43,7 +48,7 @@
 - Temperatures: green normal → yellow → red
 - `LOAD` has no absolute warning level: it is normalised by core count, yellow
   from 70 % of the cores, red from 100 %. The 5 min average stays a gray sub-line
-- `12V` displays 2 decimals (`12.06`) and is colored by the deviation from
+- `12V` displays 1 decimal (`12.1V`) and is colored by the deviation from
   12.00 V: yellow from 5 %, red from 8 %
 - `SWAP` is yellow from 50 % and red from 80 % — in use at all is the signal,
   saturating it is the alarm
@@ -56,7 +61,7 @@
 
 | Group | Sources |
 |---|---|
-| CPU | `psutil.cpu_percent` (UTIL average, CORE busiest thread), `/proc/loadavg` (LOAD, 1 and 5 min), `k10temp` or `coretemp` hwmon (TEMP, CCD1), RAPL (PWR), cpufreq (max core CLK) |
+| CPU | `psutil.cpu_percent` (UTIL average, CORE busiest thread), `/proc/loadavg` (LOAD, 1 and 5 min), `k10temp` or `coretemp` hwmon (TEMP, CCD1/CCD2), RAPL (PWR), cpufreq (max core CLK) |
 | GPU | NVML via `ctypes` (util, temp, VRAM, power, fan, clock); `nvidia-smi` fallback |
 | SYSTEM | RAM/swap (`psutil.virtual_memory`, `psutil.swap_memory`), NVMe hwmon temperatures (NV1–NV3), `os.statvfs("/")` (DSK: free space) |
 | I/O | `/proc/net/dev` (DOWN, UP — physical NICs preferred), `/proc/diskstats` (READ, WRITE) |

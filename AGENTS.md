@@ -15,6 +15,7 @@ This repository implements a standalone Linux system monitor for **Elgato Stream
   - Let `run()`'s pre-render `spec` cache and `push_key()` skip unchanged keys.
 - **No hardcoded paths**: `install-service.sh` substitutes `@REPO@` and `@PYTHON@` into `deck-stats.service`. Never commit absolute user paths.
 - **Offline tests**: keep `test_deck_stats.py` and `test_differential.py` 100% offline (mock hardware/sysfs/subprocess in tests).
+- **Docs & assets in sync**: before committing any layout, visual, sensor, or test change, regenerate the preview (`deck_stats.py --preview`), update `assets/deck-mockup.png` when visuals change, and keep `README.md`, `docs/`, and `AGENTS.md` aligned.
 
 ---
 
@@ -90,7 +91,7 @@ Before editing any file or running `sudo ./install-udev.sh`, summarize your find
 |---|---|
 | Different GPU TDP, PSU wattage, brightness, or multi-GPU index | Set `DECK_GPU_POWER_MAX`, `DECK_PSU_POWER_MAX`, `DECK_BRIGHTNESS`, `DECK_GPU_INDEX` in `~/.config/deck-stats.env` (no code edit needed). |
 | No `corsairpsu` PSU (`hwmon` missing) | Row 3 cols `4–7` (`PSU`, `FAN`, `VRM`, `12V`) show `--`. Repurpose them in `WIDGETS`, `ACCENTS`, `HISTORY_KEYS`, `SUBS` using motherboard `hwmon` (fans, chipset/VRM temp, VCore), AIO temp, or extra disk/network/mount keys. |
-| Intel CPU (`coretemp`, no `Tccd1`) | `CCD1` `(0, 6)` intentionally renders `--` (`CCD1_TEMP_ATTR` is `None`). Keep `--` or replace `(0, 6)` in `WIDGETS` (e.g. CPU fan RPM, package power, or `Core 0` temp). |
+| Intel CPU (`coretemp`, no `Tccd1`) | `CCD` `(0, 6)` intentionally renders `--` (`CCD1_TEMP_ATTR` and `CCD2_TEMP_ATTR` are `None`). Keep `--` or replace `(0, 6)` in `WIDGETS` (e.g. CPU fan RPM, package power, or `Core 0` temp). |
 | Fewer or more than 3 NVMe drives, or SATA drives | Adjust `(2, 1..3)` in `WIDGETS` (or load `drivetemp` kernel module and add `find_hwmons("drivetemp")` for SATA temperatures). Keep one fixed slot per drive so missing readings never shift neighboring labels. |
 | AMD GPU (`amdgpu`) or Intel GPU (`i915` / `xe`) | Replace/extend `gpu_read()` in `deck_stats.py` using sysfs/hwmon (`/sys/class/drm/cardN/device/gpu_busy_percent`, `mem_info_vram_used`, `mem_info_vram_total`, and `amdgpu` hwmon `temp1_input`, `power1_average`/`power1_input`, `fan1_input`, `freq1_input`), returning the exact same dict schema (`temp`, `util`, `fan`, `power`, `mem_used` in MiB, `mem_total` in MiB, `clk` in GHz). Zero subprocess overhead. |
 | Non-XL Stream Deck (e.g. MK.2 `3x5` 72×72, Mini `2x3` 80×80) | Update `ROWS`, `COLS`, `KEY_W`, `KEY_H`, `VALUE_MAX_W`, `LABEL_XY`/`UNIT_XY`/`BAR_BOX`/`SPARK_BOX`/`SUB_CY`, `WIDGETS`, `_accent_map()`, `HISTORY_KEYS`, `UNITS`, `SUBS`, `KEY_TIME`, `KEY_CPU_MAX`, `KEY_GPU_MAX`, and `_check_layout()`. `pick_deck()` already checks `(ROWS, COLS)`. |
@@ -113,7 +114,7 @@ After making any code changes:
    ```bash
    .venv/bin/python deck_stats.py --preview
    ```
-   Check `/tmp/deck_preview/deck_mockup.png` to confirm no text clipping, collisions, or broken layouts.
+   Check `/tmp/deck_preview/deck_mockup.png` to confirm no text clipping, collisions, or broken layouts. When layout or visuals change, copy it to `assets/deck-mockup.png` and sync `README.md` / `docs/` before committing.
 3. **Check polling overhead**:
    ```bash
    .venv/bin/python benchmark.py --skip-deck --skip-soak --iters 15

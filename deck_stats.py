@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stream Deck 8x4 dashboard (final layout).
 
-  Row 0  CPU    UTIL | TEMP | MAX  | CLK | PWR | LOAD | CCD1 | CORE
+  Row 0  CPU    UTIL | TEMP | MAX  | CLK | PWR | LOAD | CCD  | CORE
   Row 1  GPU    UTIL | TEMP | MAX  | CLK | PWR | FAN  | VRAM | MEM
   Row 2  SYSTEM TIME | NV1  | NV2  | NV3 | DSK | SWAP | RAM  | MEM
   Row 3  I/O+PSU DOWN| UP   | READ |WRITE| PSU | FAN  | VRM  | 12V
@@ -128,9 +128,10 @@ VALUE_MAX_W = KEY_W - 6
 LABEL_XY = (6, 7)           # top-left, under the 4 px accent strip
 LABEL_SIZE = 14
 UNIT_XY = (90, 15)          # top-right, vertically centred on the label
-UNIT_SIZE = 11
+UNIT_SIZE = 13
+VALUE_CY = 46               # vertical centre of the big value
 SUB_CY = 82                 # sub-line centre, aligned with bar/sparkline
-SUB_SIZE = 13               # sub-line font, shrunk per key if it would not fit
+SUB_SIZE = 14               # sub-line font, shrunk per key if it would not fit
 SUB_MAX_W = 84              # sub-line horizontal budget
 BAR_BOX = (6, 79, 90, 88)   # bar, bottom zone (84x10 pill)
 SPARK_BOX = (6, 72, 90, 90)  # sparkline, bottom zone
@@ -183,6 +184,7 @@ COL_BG_CRIT = (60, 14, 14)      # background tint once a key is in CRIT state
 COL_TRACK = (42, 42, 53)
 COL_TRACK_CRIT = (96, 28, 28)
 COL_TITLE = (154, 165, 181)
+COL_SUB = (176, 186, 200)
 COL_VALUE = (240, 240, 245)
 COL_OFF = (96, 96, 108)
 COL_OK = (61, 220, 132)
@@ -350,6 +352,7 @@ def nvme_hwmons() -> list:
 CPUTEMP = None
 CPU_TEMP_ATTR = "temp1_input"
 CCD1_TEMP_ATTR = None
+CCD2_TEMP_ATTR = None
 NVMES = []
 CORSAIR = None
 RAPL = None
@@ -358,12 +361,13 @@ RAPL_RANGE = None
 
 def discover_sensors():
     """Detect CPU, NVMe, PSU hwmon paths and RAPL energy counter."""
-    global CPUTEMP, CPU_TEMP_ATTR, CCD1_TEMP_ATTR, NVMES, CORSAIR, RAPL, RAPL_RANGE
+    global CPUTEMP, CPU_TEMP_ATTR, CCD1_TEMP_ATTR, CCD2_TEMP_ATTR, NVMES, CORSAIR, RAPL, RAPL_RANGE
     # CPU temperature chip: AMD exposes k10temp, Intel coretemp.
     CPUTEMP = find_hwmon("k10temp", "coretemp")
     CPU_TEMP_ATTR = find_hwmon_attr(
         CPUTEMP, "Tctl", "Tdie", "Package id 0", fallback="temp1_input")
     CCD1_TEMP_ATTR = find_hwmon_attr(CPUTEMP, "Tccd1")
+    CCD2_TEMP_ATTR = find_hwmon_attr(CPUTEMP, "Tccd2")
     NVMES = nvme_hwmons()
     CORSAIR = find_hwmon("corsairpsu", "corsair-psu")
     RAPL, RAPL_RANGE = find_rapl()
@@ -852,7 +856,7 @@ class App:
 
     def _refresh_hwmons(self, t_now):
         """Re-probe hwmon sysfs paths if a previously detected device vanished."""
-        global CPUTEMP, CPU_TEMP_ATTR, CCD1_TEMP_ATTR, NVMES, CORSAIR
+        global CPUTEMP, CPU_TEMP_ATTR, CCD1_TEMP_ATTR, CCD2_TEMP_ATTR, NVMES, CORSAIR
         newly_lost = set()
         if CPUTEMP is not None and not CPUTEMP.is_dir():
             newly_lost.add("cpu")
@@ -876,6 +880,7 @@ class App:
                 CPU_TEMP_ATTR = find_hwmon_attr(
                     CPUTEMP, "Tctl", "Tdie", "Package id 0", fallback="temp1_input")
                 CCD1_TEMP_ATTR = find_hwmon_attr(CPUTEMP, "Tccd1")
+                CCD2_TEMP_ATTR = find_hwmon_attr(CPUTEMP, "Tccd2")
                 self._lost_hwmons.discard("cpu")
                 print(f"[hwmon] re-detected cpu_temp: {cpu.name}", file=sys.stderr)
         if "nvme" in self._lost_hwmons:
@@ -906,6 +911,7 @@ class App:
             "cpu_core_max": _core_max(),
             "cpu_temp": hwmon_scaled(CPUTEMP, CPU_TEMP_ATTR, 1000),
             "ccd1_temp": hwmon_scaled(CPUTEMP, CCD1_TEMP_ATTR, 1000),
+            "ccd2_temp": hwmon_scaled(CPUTEMP, CCD2_TEMP_ATTR, 1000),
             "cpu_clk": self._cpu_clk(),
             "gpu": self._read_gpu(t),
             # one slot per drive, None when that drive is not reporting: keeps
@@ -1033,7 +1039,7 @@ class App:
 
 # ---------------- Widgets ----------------
 # (row, column, label, kind, getter(App, sample)->value, warn, crit)
-# kind: pct=bar+%, temp, peak, w, ghz, gb, v, rpm, loadpair, clock, rate
+# kind: pct=bar+%, temp, temppair, peak, w, ghz, gb, v, rpm, loadpair, clock, rate
 
 APP = App()
 
@@ -1057,7 +1063,7 @@ WIDGETS = [
     (0, 3, "CLK",  "ghz",  lambda a, s: s["cpu_clk"], 0, 0),
     (0, 4, "PWR",  "w",    lambda a, s: a.cpu_pwr(s), 0, 0),
     (0, 5, "LOAD", "loadpair", lambda a, s: tuple(s["load"]), 0, 0),
-    (0, 6, "CCD1", "temp", lambda a, s: s["ccd1_temp"], 75, 90),
+    (0, 6, "CCD", "temppair", lambda a, s: (s["ccd1_temp"], s["ccd2_temp"]), 75, 90),
     (0, 7, "CORE", "pct", lambda a, s: s["cpu_core_max"], 90, 101),
     # --- Row 1: GPU ---
     (1, 0, "UTIL", "pct",  lambda a, s: (s["gpu"] or {}).get("util"), 60, 85),
@@ -1250,20 +1256,42 @@ def resolve_sub(row, col, s):
         return None
 
 
-def spark_points(values, box=SPARK_BOX):
+def spark_points(values, box=SPARK_BOX, min_span=None, floor=None):
     """Polyline points for a sparkline, scaled min-max inside box."""
     x0, y0, x1, y1 = box
     lo, hi = min(values), max(values)
+    if floor is not None:
+        lo = min(lo, floor)
     # Minimum span guard: a flat window must render as a flat line in the
     # middle of the zone instead of magnifying sensor noise to full height.
     guard = max(abs(hi), abs(lo), 1.0) * SPARK_MIN_SPAN
+    if min_span is not None:
+        guard = max(guard, min_span)
     if hi - lo < guard:
-        mid = (hi + lo) / 2
-        lo, hi = mid - guard / 2, mid + guard / 2
+        if floor is not None:
+            hi = lo + guard
+        else:
+            mid = (hi + lo) / 2
+            lo, hi = mid - guard / 2, mid + guard / 2
     span = hi - lo
     step = (x1 - x0) / (len(values) - 1)
     return [(x0 + i * step, y1 - (v - lo) / span * (y1 - y0))
             for i, v in enumerate(values)]
+
+
+def _spark_params(kind, cell):
+    """(min_span, floor) scaling parameters for a sparkline key."""
+    if kind in ("temp", "peak"):
+        return (5.0, None)
+    if kind == "w":
+        if cell == (3, 4):
+            return (PSU_POWER_MAX * 0.10, None)
+        if cell == (1, 4):
+            return (GPU_POWER_MAX * 0.10, None)
+        return (25.0, None)
+    if kind == "rate":
+        return (1024.0, 0.0)
+    return (None, None)
 
 
 def _blend(c1, c2, alpha: float):
@@ -1299,13 +1327,14 @@ def _draw_bar(img: Image.Image, ratio: float, color, track_color):
     strip.close()
 
 
-def _draw_sparkline(img: Image.Image, values, color, bg):
+def _draw_sparkline(img: Image.Image, values, color, bg, min_span=None, floor=None):
     """Draw a 2x supersampled sparkline with soft area fill and end dot."""
     x0, y0, x1, y1 = SPARK_BOX
     w, h = x1 - x0, y1 - y0
     hi = Image.new("RGB", (w * 2, h * 2), bg)
     hd = ImageDraw.Draw(hi)
-    pts = spark_points(values, box=(2, 3, w * 2 - 4, h * 2 - 3))
+    pts = spark_points(values, box=(2, 3, w * 2 - 4, h * 2 - 3),
+                       min_span=min_span, floor=floor)
     poly = [(pts[0][0], h * 2 - 1)] + pts + [(pts[-1][0], h * 2 - 1)]
     hd.polygon(poly, fill=_blend(bg, color, 0.22))
     hd.line(pts, fill=color, width=4, joint="curve")
@@ -1327,8 +1356,25 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
     """
     size_max = 40
     suffix = ""
+    temppair_rows = None
     if value is None:
         text, ratio, color = "--", None, COL_OFF
+    elif kind == "temppair":
+        t1, t2 = value
+        ratio = None
+        if t1 is None and t2 is None:
+            text, color = "--", COL_OFF
+        elif t2 is None:
+            # Single-CCD fallback: keep the centered single-temperature layout.
+            text, color = f"{t1:.0f}°", key_color(t1, warn, crit)
+        else:
+            c1 = key_color(t1, warn, crit)
+            c2 = key_color(t2, warn, crit)
+            color = COL_CRIT if (c1 == COL_CRIT or c2 == COL_CRIT) else COL_VALUE
+            temppair_rows = (
+                ("C1", "--" if t1 is None else f"{t1:.0f}°", c1, 44),
+                ("C2", "--" if t2 is None else f"{t2:.0f}°", c2, 74),
+            )
     elif kind == "clock":
         # (HH:MM, uptime seconds): the clock leads, the uptime goes underneath
         clock, up_sec = value
@@ -1364,7 +1410,7 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
             text = f"{value:.0f}" if value >= 100 else f"{value:.1f}"
             suffix = "G"
         elif kind == "v":
-            text = f"{value:.2f}"
+            text, suffix = f"{value:.1f}", "V"
             color = rail_color(value)
         elif kind == "rpm":
             text = f"{value:.0f}"
@@ -1377,9 +1423,8 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
         else:
             text = f"{value}"
 
-    # Vertical centre of the value. Keep the jump between rows small.
-    has_bottom = ratio is not None or sub is not None or history is not None
-    cy = 45 if has_bottom else 50
+    # Vertical centre of the value.
+    cy = VALUE_CY
 
     # A key that reached its critical threshold gets a dark red background so
     # the state is visible from across the room, not just from the glyph color.
@@ -1407,7 +1452,22 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
         if d.textlength(unit, font=f_unit) + gap <= room:
             d.text(UNIT_XY, unit, font=f_unit, fill=COL_TITLE, anchor="rm")
 
-    if suffix:
+    if temppair_rows is not None:
+        f_tag = font(14)
+        max_row_w = 90 - 8
+        for tag, val_text, val_color, row_y in temppair_rows:
+            tag_w = d.textlength(tag, font=f_tag)
+            size = 30
+            while size > 18:
+                f_val = font(size)
+                if tag_w + 4 + d.textlength(val_text, font=f_val) <= max_row_w:
+                    break
+                size -= 2
+            else:
+                f_val = font(size)
+            d.text((8, row_y), tag, font=f_tag, fill=COL_TITLE, anchor="lm")
+            d.text((90, row_y), val_text, font=f_val, fill=val_color, anchor="rm")
+    elif suffix:
         size = size_max
         while size > 20:
             f_val = font(size)
@@ -1435,20 +1495,30 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
         f_val = font(size)
         # anchor="mm" pins the optical centre, so keys where the font had to
         # shrink ("12.06") line up with the ones that did not ("45").
-        d.text((KEY_W / 2, cy), text, font=f_val, fill=color, anchor="mm")
+        if text.endswith("°"):
+            w_all = d.textlength(text, font=f_val)
+            w_deg = d.textlength("°", font=f_val)
+            cx = min(KEY_W / 2 + w_deg / 2.0, KEY_W - 3 - w_all / 2.0)
+        else:
+            cx = KEY_W / 2
+        d.text((cx, cy), text, font=f_val, fill=color, anchor="mm")
 
-    if ratio is not None:  # bar only on UTIL/VRAM/RAM/FAN
-        _draw_bar(img, ratio, color,
-                  COL_TRACK_CRIT if bg == COL_BG_CRIT else COL_TRACK)
-    elif sub:              # bottom zone: bar wins, then the sub-line
-        size_sub = SUB_SIZE
-        while (size_sub > 9
-               and d.textlength(sub, font=font(size_sub)) > SUB_MAX_W):
-            size_sub -= 1          # e.g. 'up 999d 23h': shrink this key only
-        d.text((KEY_W / 2, SUB_CY), sub, font=font(size_sub), fill=COL_TITLE,
-               anchor="mm")
-    elif history is not None and len(history) > 1:
-        _draw_sparkline(img, history, color, bg)
+    if temppair_rows is None:
+        if ratio is not None:  # bar only on UTIL/VRAM/RAM/FAN
+            _draw_bar(img, ratio, color,
+                      COL_TRACK_CRIT if bg == COL_BG_CRIT else COL_TRACK)
+        elif sub:              # bottom zone: bar wins, then the sub-line
+            size_sub = SUB_SIZE
+            while (size_sub > 9
+                   and d.textlength(sub, font=font(size_sub)) > SUB_MAX_W):
+                size_sub -= 1          # e.g. 'up 999d 23h': shrink this key only
+            d.text((KEY_W / 2, SUB_CY), sub, font=font(size_sub), fill=COL_SUB,
+                   anchor="mm")
+        elif history is not None and len(history) > 1:
+            spark_color = COL_TITLE if color == COL_VALUE else color
+            min_span, floor = _spark_params(kind, cell)
+            _draw_sparkline(img, history, spark_color, bg,
+                            min_span=min_span, floor=floor)
 
     return img
 
@@ -1749,6 +1819,7 @@ def preview():
     s = {
         "t": time.monotonic(),
         "cpu_pct": 57, "cpu_core_max": 93, "cpu_temp": 61.2, "ccd1_temp": 49.0,
+        "ccd2_temp": 46.0,
         "cpu_clk": 5.24,
         "gpu": {"temp": 68.0, "util": 94, "fan": 55, "power": 412.0,
                 "mem_used": 28950.0, "mem_total": 32607.0, "clk": 2.86},
