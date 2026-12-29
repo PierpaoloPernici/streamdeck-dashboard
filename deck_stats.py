@@ -181,6 +181,7 @@ def font(size: int) -> ImageFont.ImageFont:
 
 COL_BG = (14, 14, 18)
 COL_BG_CRIT = (60, 14, 14)      # background tint once a key is in CRIT state
+BG_TINT_ALPHA = 0.11            # subtle accent tint on non-critical key backgrounds
 COL_TRACK = (42, 42, 53)
 COL_TRACK_CRIT = (96, 28, 28)
 COL_TITLE = (154, 165, 181)
@@ -1428,11 +1429,16 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
 
     # A key that reached its critical threshold gets a dark red background so
     # the state is visible from across the room, not just from the glyph color.
-    bg = COL_BG_CRIT if color == COL_CRIT else COL_BG
+    accent = ACCENTS.get(cell)
+    if color == COL_CRIT:
+        bg = COL_BG_CRIT
+    elif accent is not None:
+        bg = _blend(COL_BG, accent, BG_TINT_ALPHA)
+    else:
+        bg = COL_BG
 
     img = Image.new("RGB", (KEY_W, KEY_H), bg)
     d = ImageDraw.Draw(img)
-    accent = ACCENTS.get(cell)
     if accent is not None:
         strip = COL_CRIT if bg == COL_BG_CRIT else accent
         d.rectangle((0, 0, KEY_W - 1, 2), fill=strip)
@@ -1505,8 +1511,13 @@ def render_key(label, kind, value, warn=0, crit=0, cell=None, unit=None,
 
     if temppair_rows is None:
         if ratio is not None:  # bar only on UTIL/VRAM/RAM/FAN
-            _draw_bar(img, ratio, color,
-                      COL_TRACK_CRIT if bg == COL_BG_CRIT else COL_TRACK)
+            if bg == COL_BG_CRIT:
+                track_color = COL_TRACK_CRIT
+            elif accent is not None:
+                track_color = _blend(COL_TRACK, accent, 0.14)
+            else:
+                track_color = COL_TRACK
+            _draw_bar(img, ratio, color, track_color)
         elif sub:              # bottom zone: bar wins, then the sub-line
             size_sub = SUB_SIZE
             while (size_sub > 9

@@ -69,6 +69,19 @@ def test_colors_and_crit_background():
         finally:
             img.close()
 
+    tinted = ds.render_key("UTIL", "pct", 50, 60, 85, cell=(0, 0))
+    try:
+        assert tinted.getpixel((2, 20)) == ds._blend(
+            ds.COL_BG, ds.CPU_ACCENT, ds.BG_TINT_ALPHA)
+    finally:
+        tinted.close()
+
+    crit_tinted = ds.render_key("UTIL", "pct", 94, 60, 85, cell=(1, 0))
+    try:
+        assert crit_tinted.getpixel((2, 20)) == ds.COL_BG_CRIT
+    finally:
+        crit_tinted.close()
+
     rpm_img = ds.render_key("FAN", "rpm", 368)
     try:
         assert rpm_img.size == (ds.KEY_W, ds.KEY_H)

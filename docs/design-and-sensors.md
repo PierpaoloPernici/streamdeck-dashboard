@@ -39,8 +39,11 @@
 - A 4 px accent strip (3 px solid + 1 px fade) on the top edge of every key
   marks its group: blue = CPU row, violet = GPU row, cyan = SYSTEM row, gray =
   `TIME` (a clock, not a system metric) and the I/O keys, pink = the
-  power-supply half of row 3. These hues are outside the green/amber/red family
-  on purpose, which is reserved for status
+  power-supply half of row 3. Non-critical keys also receive a subtle background
+  tint (and matching bar track) blended from their group accent
+  (`BG_TINT_ALPHA`), while critical keys still switch to solid dark red
+  (`COL_BG_CRIT`). These hues are outside the green/amber/red family on purpose,
+  which is reserved for status
 - `UTIL` is the average load across all threads; `CORE` is the busiest single
   logical CPU. On a wide CPU the two tell different stories: 3 % average can
   still mean one thread pinned at 100 %. `CORE` is amber from 90 %, and
